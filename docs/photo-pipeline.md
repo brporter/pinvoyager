@@ -115,6 +115,11 @@ public voyage and discovery responses use `Granularity::apply`.
 
 ## Conversion and recovery
 
+Live upload and periodic recovery share a process-local claim for each photo.
+The claim covers queued and running work and is released when that work
+finishes or is cancelled. Recovery can schedule a still-pending photo after
+a worker restart.
+
 `photos/worker.rs::spawn` owns the dispatcher, maintenance, and conversion tasks. The
 dispatcher takes a concurrency permit before receiving another job, so waiting work
 stays in the queue, which holds at most 256 jobs by default. A job carries OpenTelemetry

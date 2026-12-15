@@ -83,6 +83,64 @@ async fn a_detached_queue_refuses_work() {
     );
 }
 
+#[tokio::test]
+async fn a_queued_or_running_photo_has_one_live_claim() {
+    let (sender, mut receiver) = mpsc::channel(2);
+    let queue = VariantQueue::from_sender(sender);
+    let id = Uuid::now_v7();
+    queue
+        .enqueue(VariantJob::new(id))
+        .await
+        .expect("initial queue");
+    let active = receiver.recv().await.expect("claimed photo");
+    queue
+        .reserve()
+        .await
+        .expect("capacity")
+        .send(VariantJob::new(id));
+    queue
+        .enqueue(VariantJob::new(id))
+        .await
+        .expect("recovery duplicate");
+    assert!(receiver.try_recv().is_err());
+
+    drop(active);
+    queue
+        .enqueue(VariantJob::new(id))
+        .await
+        .expect("claim released");
+    assert_eq!(receiver.recv().await.expect("recovered").photo_id, id);
+}
+
+#[tokio::test]
+async fn a_closed_receiver_releases_a_claim_from_a_waiting_sender() {
+    let (sender, receiver) = mpsc::channel(1);
+    let queue = VariantQueue::from_sender(sender);
+    queue
+        .enqueue(VariantJob::new(Uuid::now_v7()))
+        .await
+        .expect("fill the queue");
+    let id = Uuid::now_v7();
+    let send = {
+        let queue = queue.clone();
+        tokio::spawn(async move { queue.enqueue(VariantJob::new(id)).await })
+    };
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !queue.claims.lock().expect("claims").contains(&id) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("producer is waiting with its claim");
+    drop(receiver);
+    let error = send
+        .await
+        .expect("producer exits")
+        .expect_err("receiver closed");
+    assert_eq!(error.0.photo_id, id);
+    assert!(!queue.claims.lock().expect("claims").contains(&id));
+}
+
 #[test]
 fn derive_writes_all_variants_from_one_original() {
     let scratch = ScratchDir::new("worker-derive");
@@ -186,7 +244,7 @@ async fn recovery_reports_database_failures_and_leaves_the_queue_untouched() {
         .expect("valid lazy pool URL");
     let (sender, mut receiver) = mpsc::channel(1);
 
-    recover(pool, sender).await;
+    recover(pool, &VariantQueue::from_sender(sender)).await;
 
     assert!(receiver.try_recv().is_err());
 }
@@ -195,7 +253,7 @@ async fn recovery_reports_database_failures_and_leaves_the_queue_untouched() {
 async fn recovery_returns_cleanly_when_no_photos_are_pending(pool: PgPool) {
     let (sender, mut receiver) = mpsc::channel(1);
 
-    recover(pool, sender).await;
+    recover(pool, &VariantQueue::from_sender(sender)).await;
 
     assert!(receiver.try_recv().is_err());
 }
@@ -227,7 +285,7 @@ async fn recovery_enqueues_each_photo_that_is_still_pending(pool: PgPool) {
     let id = insert_pending_photo(&pool).await;
     let (sender, mut receiver) = mpsc::channel(1);
 
-    recover(pool, sender).await;
+    recover(pool, &VariantQueue::from_sender(sender)).await;
 
     assert_eq!(receiver.recv().await.map(|job| job.photo_id), Some(id));
 }
@@ -238,7 +296,7 @@ async fn recovery_stops_when_the_worker_queue_is_closed(pool: PgPool) {
     let (sender, receiver) = mpsc::channel(1);
     drop(receiver);
 
-    recover(pool, sender).await;
+    recover(pool, &VariantQueue::from_sender(sender)).await;
 }
 
 #[tokio::test]
@@ -348,7 +406,7 @@ async fn recovery_walks_every_page_without_a_restart(pool: PgPool) {
     sqlx::query("INSERT INTO photos (id,owner_id,voyage_id,content_hash,byte_size,width,height,original_format) SELECT gen_random_uuid(),$1,$2,repeat('a',64),1,1,1,'jpeg' FROM generate_series(1,1001)")
         .bind(owner.id).bind(voyage).execute(&pool).await.expect("pending backlog");
     let (sender, mut receiver) = mpsc::channel(1001);
-    recover(pool, sender).await;
+    recover(pool, &VariantQueue::from_sender(sender)).await;
     let mut ids = std::collections::HashSet::new();
     while let Ok(job) = receiver.try_recv() {
         assert!(ids.insert(job.photo_id));
@@ -386,11 +444,11 @@ async fn a_shutdown_deadline_aborts_the_owned_task() {
     let abort = task.abort_handle();
     let (sender, _receiver) = mpsc::channel(1);
     let queue = VariantQueue {
-        sender,
         lifecycle: Some(Arc::new(Lifecycle {
             stop,
             task: Mutex::new(Some(task)),
         })),
+        ..VariantQueue::from_sender(sender)
     };
     queue.shutdown(Duration::from_millis(1)).await;
     assert!(abort.is_finished());

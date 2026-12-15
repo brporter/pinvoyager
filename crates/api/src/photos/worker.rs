@@ -4,6 +4,7 @@
 //! Uploads wait for queue capacity. Decoding and encoding use the blocking pool
 //! without a database connection; final writes hold the content lock.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -38,6 +39,24 @@ pub struct VariantJob {
     context: opentelemetry::Context,
     voyage_id: Option<Uuid>,
     queue_wait: tracing::Span,
+    claim: Option<Arc<JobClaim>>,
+}
+
+type Claims = Arc<Mutex<HashSet<Uuid>>>;
+
+#[derive(Debug)]
+struct JobClaim {
+    id: Uuid,
+    claims: Claims,
+}
+
+impl Drop for JobClaim {
+    fn drop(&mut self) {
+        self.claims
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.id);
+    }
 }
 
 impl VariantJob {
@@ -53,7 +72,23 @@ impl VariantJob {
             context,
             voyage_id: None,
             queue_wait,
+            claim: None,
         }
+    }
+
+    fn claim(&mut self, claims: &Claims) -> bool {
+        if !claims
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(self.photo_id)
+        {
+            return false;
+        }
+        self.claim = Some(Arc::new(JobClaim {
+            id: self.photo_id,
+            claims: claims.clone(),
+        }));
+        true
     }
 
     pub fn with_voyage(mut self, voyage_id: Uuid) -> Self {
@@ -67,7 +102,23 @@ impl VariantJob {
 #[derive(Clone)]
 pub struct VariantQueue {
     sender: mpsc::Sender<VariantJob>,
+    claims: Claims,
     lifecycle: Option<Arc<Lifecycle>>,
+}
+
+/// Capacity reserved before committing a photo upload.
+pub struct VariantPermit {
+    permit: mpsc::OwnedPermit<VariantJob>,
+    claims: Claims,
+}
+
+impl VariantPermit {
+    /// Leave the job with the existing owner if recovery has already queued it.
+    pub fn send(self, mut job: VariantJob) {
+        if job.claim(&self.claims) {
+            self.permit.send(job);
+        }
+    }
 }
 
 struct Lifecycle {
@@ -80,6 +131,7 @@ impl VariantQueue {
     pub fn from_sender(sender: mpsc::Sender<VariantJob>) -> Self {
         Self {
             sender,
+            claims: Arc::default(),
             lifecycle: None,
         }
     }
@@ -106,17 +158,31 @@ impl VariantQueue {
     /// Waits for queue capacity and enqueues a job. Returns an error if the
     /// receiver has closed.
     #[tracing::instrument(name = "photo.enqueue", skip_all, fields(photo.id = %job.photo_id), err)]
-    pub async fn enqueue(&self, job: VariantJob) -> Result<(), mpsc::error::SendError<VariantJob>> {
-        self.sender.send(job).await
+    pub async fn enqueue(
+        &self,
+        mut job: VariantJob,
+    ) -> Result<(), mpsc::error::SendError<VariantJob>> {
+        if self.sender.is_closed() {
+            return Err(mpsc::error::SendError(job));
+        }
+        if job.claim(&self.claims) {
+            self.sender.send(job).await.map_err(|mut error| {
+                error.0.claim = None;
+                error
+            })?;
+        }
+        Ok(())
     }
 
     /// Reserve acceptance before committing the photo row. Dropping an unused
     /// permit returns capacity; sending with it is synchronous.
     #[tracing::instrument(name = "photo.enqueue", skip_all, err)]
-    pub async fn reserve(
-        &self,
-    ) -> Result<mpsc::OwnedPermit<VariantJob>, mpsc::error::SendError<()>> {
-        self.sender.clone().reserve_owned().await
+    pub async fn reserve(&self) -> Result<VariantPermit, mpsc::error::SendError<()>> {
+        let permit = self.sender.clone().reserve_owned().await?;
+        Ok(VariantPermit {
+            permit,
+            claims: self.claims.clone(),
+        })
     }
 
     /// Returns a queue with no receiver for tests. Enqueue and reservation fail.
@@ -132,6 +198,7 @@ impl VariantQueue {
 /// queue handle used to enqueue jobs and shut down the worker.
 pub fn spawn(pool: PgPool, config: Arc<Config>) -> VariantQueue {
     let (sender, receiver) = mpsc::channel(config.photos.variant_queue_depth.max(1));
+    let mut queue = VariantQueue::from_sender(sender);
     let permits = Arc::new(Semaphore::new(config.photos.variant_concurrency.max(1)));
     let (stop, stopped) = watch::channel(false);
     let lifecycle = Arc::new(Lifecycle {
@@ -142,7 +209,7 @@ pub fn spawn(pool: PgPool, config: Arc<Config>) -> VariantQueue {
     let maintenance_config = config.clone();
     let maintenance_stop = stopped.clone();
     let recovery_pool = pool.clone();
-    let recovery_sender = sender.clone();
+    let recovery_queue = queue.clone();
     let recovery_stop = stopped.clone();
     let orphan_pool = pool.clone();
     let orphan_root = config.photos.storage_root.clone();
@@ -156,7 +223,7 @@ pub fn spawn(pool: PgPool, config: Arc<Config>) -> VariantQueue {
             recovery_stop,
             Duration::ZERO,
             MAINTENANCE_INTERVAL,
-            async move || recover(recovery_pool.clone(), recovery_sender.clone()).await,
+            async move || recover(recovery_pool.clone(), &recovery_queue).await,
         ));
         tasks.spawn(periodically(
             maintenance_stop,
@@ -181,10 +248,8 @@ pub fn spawn(pool: PgPool, config: Arc<Config>) -> VariantQueue {
         .task
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(task);
-    VariantQueue {
-        sender,
-        lifecycle: Some(lifecycle),
-    }
+    queue.lifecycle = Some(lifecycle);
+    queue
 }
 
 /// Run one pass at a time, skipping missed ticks. Shutdown cancels the pass.
@@ -304,7 +369,7 @@ async fn dispatch_owned(
 /// Scans pending photos and requeues them in pages, including uploads
 /// interrupted by an earlier process exit.
 #[tracing::instrument(name = "photo.recover", skip_all)]
-async fn recover(pool: PgPool, sender: mpsc::Sender<VariantJob>) {
+async fn recover(pool: PgPool, queue: &VariantQueue) {
     if let Some(metrics) = crate::telemetry::instruments() {
         match sqlx::query_as::<_, (i64, f64)>(
             "SELECT count(*), COALESCE(EXTRACT(EPOCH FROM (now() - min(created_at)))::double precision, 0)
@@ -328,7 +393,7 @@ async fn recover(pool: PgPool, sender: mpsc::Sender<VariantJob>) {
         let count = pending.len();
         for id in pending {
             after = Some(id);
-            if sender.send(VariantJob::new(id)).await.is_err() {
+            if queue.enqueue(VariantJob::new(id)).await.is_err() {
                 return;
             }
         }
