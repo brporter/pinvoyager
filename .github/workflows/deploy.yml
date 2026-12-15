@@ -3,6 +3,11 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      publish_latest:
+        description: Update latest from main during an approved release window
+        type: boolean
+        default: false
 permissions:
   contents: read
   packages: write
@@ -39,7 +44,7 @@ jobs:
           push: true
           tags: |
             ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}:${{ github.sha }}
-            ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}:latest
+            ${{ (github.event_name == 'push' || (github.ref == 'refs/heads/main' && inputs.publish_latest)) && format('ghcr.io/{0}/{1}:latest', github.repository_owner, matrix.image) || '' }}
           build-args: |
             VITE_TILE_URL=${{ vars.VITE_TILE_URL }}
           cache-from: type=gha,scope=${{ matrix.image }}
