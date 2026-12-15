@@ -12,6 +12,69 @@ fn aged_file(path: &Path, when: SystemTime) {
         .expect("mtime");
 }
 
+#[sqlx::test]
+async fn referenced_hashes_are_skipped_even_while_their_content_lock_is_held(pool: PgPool) {
+    let scratch = ScratchDir::new("referenced-hash");
+    let hash = ContentHash::try_from("ab".repeat(32)).expect("hash");
+    let path = storage::original_path(scratch.path(), &hash);
+    aged_file(&path, SystemTime::now() - MINIMUM_AGE * 2);
+    for _ in 0..2 {
+        let owner = crate::db::repo::users::create(&pool, None, None)
+            .await
+            .expect("owner");
+        let voyage = crate::photo_voyage::fixture_voyage(&pool, owner.id).await;
+        sqlx::query("INSERT INTO photos(id,owner_id,voyage_id,content_hash,byte_size,width,height,original_format) VALUES(gen_random_uuid(),$1,$2,$3,8,1,1,'jpeg')")
+            .bind(owner.id).bind(voyage).bind(hash.as_str()).execute(&pool).await.expect("reference");
+    }
+    let mut writer = pool.begin().await.expect("writer transaction");
+    crate::db::repo::photos::lock_content(&mut writer, hash.as_str())
+        .await
+        .expect("lock");
+
+    tokio::time::timeout(Duration::from_secs(1), sweep(&pool, scratch.path()))
+        .await
+        .expect("referenced content does not require a lock")
+        .expect("scan");
+
+    assert!(path.exists());
+    writer.rollback().await.expect("release lock");
+}
+
+#[sqlx::test]
+async fn healthy_libraries_use_bounded_batches_without_locking(pool: PgPool) {
+    let user = crate::db::repo::users::create(&pool, None, None)
+        .await
+        .expect("owner");
+    let voyage = crate::photo_voyage::fixture_voyage(&pool, user.id).await;
+    let scratch = ScratchDir::new("orphan-batches");
+    let old = SystemTime::now() - MINIMUM_AGE * 2;
+    for (start, size) in [(0_u32, 481_u32), (481, 5_000)] {
+        let hashes: Vec<_> = (start..size)
+            .map(|index| format!("{:08x}{index:056x}", index.reverse_bits()))
+            .collect();
+        sqlx::query("INSERT INTO photos(id,owner_id,voyage_id,content_hash,byte_size,width,height,original_format) SELECT gen_random_uuid(),$1,$2,hash,8,1,1,'jpeg' FROM unnest($3::text[]) AS hash")
+            .bind(user.id).bind(voyage).bind(&hashes).execute(&pool).await.expect("references");
+        for hash in hashes {
+            let hash = ContentHash::try_from(hash).expect("hash");
+            aged_file(&storage::original_path(scratch.path(), &hash), old);
+            for kind in [VariantKind::Thumb, VariantKind::Display, VariantKind::Full] {
+                aged_file(&storage::variant_path(scratch.path(), &hash, kind), old);
+            }
+        }
+        let stats = sweep(&pool, scratch.path()).await.expect("scan");
+        let paths = size as usize * 4;
+        assert_eq!(stats.old_paths, paths);
+        assert!(stats.batches >= (size as usize).div_ceil(BATCH_LIMIT));
+        assert!(stats.batches <= paths.div_ceil(BATCH_LIMIT));
+        assert!(stats.referenced >= size as usize);
+        assert_eq!((stats.locked, stats.removed, stats.errors), (0, 0, 0));
+        eprintln!(
+            "{paths} old paths, {} batch queries, no locked rechecks",
+            stats.batches
+        );
+    }
+}
+
 #[test]
 fn only_canonical_content_paths_and_shards_are_recognized() {
     let root = Path::new("store");
@@ -128,9 +191,7 @@ async fn scan_errors_propagate_and_database_errors_leave_orphans_for_retry(pool:
     let path = storage::original_path(scratch.path(), &hash);
     aged_file(&path, SystemTime::now() - MINIMUM_AGE * 2);
     pool.close().await;
-    sweep(&pool, scratch.path())
-        .await
-        .expect("individual errors are logged");
+    assert!(sweep(&pool, scratch.path()).await.is_err());
     assert!(path.exists());
 }
 

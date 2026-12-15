@@ -17,7 +17,7 @@ pub async fn schedule(connection: &mut PgConnection, hash: &str) -> Result<(), s
 /// Recheck references *after* acquiring the lock: another upload may have
 /// adopted the content since deletion committed. No CPU work holds this lock.
 pub async fn clean(pool: &PgPool, root: &Path, hash: &str) -> AppResult<()> {
-    clean_content(pool, root, hash, None).await
+    clean_content(pool, root, hash, None).await.map(|_| ())
 }
 
 /// With a cutoff, remove only older regular files and leave scheduled deletion
@@ -28,7 +28,7 @@ pub(super) async fn clean_content(
     root: &Path,
     hash: &str,
     cutoff: Option<SystemTime>,
-) -> AppResult<()> {
+) -> AppResult<usize> {
     let mut tx = pool.begin().await?;
     photos::lock_content(&mut tx, hash).await?;
     let referenced: bool =
@@ -36,20 +36,22 @@ pub(super) async fn clean_content(
             .bind(hash)
             .fetch_one(&mut *tx)
             .await?;
+    let mut removed = 0;
     if !referenced {
         let root = root.to_path_buf();
         let content = ContentHash::try_from(hash.to_owned())?;
         // A canceled caller must not release the lock while an unlink is still
         // running: a new upload could otherwise adopt and then lose this file.
-        tx = crate::blocking::run_blocking(move || {
-            if let Some(cutoff) = cutoff {
+        (tx, removed) = crate::blocking::run_blocking(move || {
+            let removed = if let Some(cutoff) = cutoff {
                 super::orphans::remove_older_than(&root, &content, cutoff)
-                    .map_err(|error| crate::AppError::Internal(Box::new(error)))?;
+                    .map_err(|error| crate::AppError::Internal(Box::new(error)))?
             } else {
                 storage::remove_content(&root, &content)
                     .map_err(|error| crate::AppError::Internal(Box::new(error)))?;
-            }
-            Ok(tx)
+                0
+            };
+            Ok((tx, removed))
         })
         .await?;
     }
@@ -60,7 +62,7 @@ pub(super) async fn clean_content(
             .await?;
     }
     tx.commit().await?;
-    Ok(())
+    Ok(removed)
 }
 
 /// Sweeps temporary files and attempts at most 1,000 due deletion records.
@@ -69,11 +71,18 @@ pub(super) async fn sweep_due(pool: &PgPool, root: &Path) -> AppResult<()> {
     if let Err(error) = super::temporary::sweep(root).await {
         tracing::warn!(%error, "stale temporary upload cleanup will be retried");
     }
-    let hashes: Vec<String> =
-        sqlx::query_scalar("SELECT content_hash FROM photo_cleanup WHERE next_attempt_at <= now() ORDER BY next_attempt_at, created_at, content_hash LIMIT 1000")
+    let records: Vec<(String, f64)> =
+        sqlx::query_as("SELECT content_hash, EXTRACT(EPOCH FROM now() - next_attempt_at)::double precision FROM photo_cleanup WHERE next_attempt_at <= now() ORDER BY next_attempt_at, created_at, content_hash LIMIT 1000")
             .fetch_all(pool)
             .await?;
-    for hash in hashes {
+    if let Some((_, age)) = records.first() {
+        tracing::info!(
+            due = records.len(),
+            oldest_due_secs = *age,
+            "processing scheduled photo cleanup"
+        );
+    }
+    for (hash, _) in records {
         if let Err(error) = clean(pool, root, &hash).await {
             // Move failures behind currently due records, so a full page of
             // persistent failures cannot prevent newer cleanup from running.
@@ -88,7 +97,7 @@ pub(super) async fn sweep_due(pool: &PgPool, root: &Path) -> AppResult<()> {
 /// Runs both cleanup passes on demand.
 pub async fn sweep(pool: &PgPool, root: &Path) -> AppResult<()> {
     sweep_due(pool, root).await?;
-    super::orphans::sweep(pool, root).await
+    super::orphans::sweep(pool, root).await.map(|_| ())
 }
 
 #[cfg(test)]

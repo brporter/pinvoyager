@@ -7,19 +7,57 @@ use super::{
 use crate::error::{AppError, AppResult};
 use sqlx::PgPool;
 use std::{
+    collections::HashSet,
     io,
     path::{Path, PathBuf},
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 const MINIMUM_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+const BATCH_LIMIT: usize = 256;
+
+#[derive(Default)]
+pub(super) struct ScanStats {
+    entries: usize,
+    old_paths: usize,
+    batches: usize,
+    referenced: usize,
+    locked: usize,
+    removed: usize,
+    errors: usize,
+}
 
 /// Walks the two content trees without following symlinks. Directory entries are
 /// streamed; only shard directory paths are retained between reads. Missing trees
 /// succeed. Scan errors propagate; individual cleanup failures are logged and
 /// retried by a later scan. Filesystem operations run through Tokio's blocking pool.
-pub(super) async fn sweep(pool: &PgPool, root: &Path) -> AppResult<()> {
+pub(super) async fn sweep(pool: &PgPool, root: &Path) -> AppResult<ScanStats> {
+    let start = Instant::now();
     let cutoff = SystemTime::now() - MINIMUM_AGE;
+    let mut stats = ScanStats::default();
+    let result = scan(pool, root, cutoff, &mut stats).await;
+    tracing::info!(
+        entries = stats.entries,
+        old_paths = stats.old_paths,
+        batches = stats.batches,
+        referenced = stats.referenced,
+        locked_rechecks = stats.locked,
+        removed = stats.removed,
+        errors = stats.errors + usize::from(result.is_err()),
+        duration_ms = start.elapsed().as_millis() as u64,
+        completed = result.is_ok(),
+        "orphan discovery pass"
+    );
+    result.map(|()| stats)
+}
+
+async fn scan(
+    pool: &PgPool,
+    root: &Path,
+    cutoff: SystemTime,
+    stats: &mut ScanStats,
+) -> AppResult<()> {
+    let mut candidates = HashSet::with_capacity(BATCH_LIMIT);
     for tree in ["originals", "variants"] {
         let mut directories = vec![(root.join(tree), 0)];
         while let Some((directory, depth)) = directories.pop() {
@@ -33,6 +71,7 @@ pub(super) async fn sweep(pool: &PgPool, root: &Path) -> AppResult<()> {
             }
             let mut entries = tokio::fs::read_dir(directory).await.map_err(internal)?;
             while let Some(entry) = entries.next_entry().await.map_err(internal)? {
+                stats.entries += 1;
                 let kind = entry.file_type().await.map_err(internal)?;
                 let path = entry.path();
                 if kind.is_dir() && depth < 2 && is_shard(&entry.file_name()) {
@@ -50,14 +89,49 @@ pub(super) async fn sweep(pool: &PgPool, root: &Path) -> AppResult<()> {
                     Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                     Err(error) => return Err(internal(error)),
                 };
-                if metadata.is_file()
-                    && metadata.modified().map_err(internal)? < cutoff
-                    && let Err(error) =
-                        cleanup::clean_content(pool, root, hash.as_str(), Some(cutoff)).await
-                {
-                    tracing::warn!(%error, "orphaned content cleanup will be retried on the next scan");
+                if metadata.is_file() && metadata.modified().map_err(internal)? < cutoff {
+                    stats.old_paths += 1;
+                    candidates.insert(hash);
+                    if candidates.len() == BATCH_LIMIT {
+                        clean_batch(pool, root, cutoff, &mut candidates, stats).await?;
+                    }
                 }
             }
+        }
+    }
+    if !candidates.is_empty() {
+        clean_batch(pool, root, cutoff, &mut candidates, stats).await?;
+    }
+    Ok(())
+}
+
+async fn clean_batch(
+    pool: &PgPool,
+    root: &Path,
+    cutoff: SystemTime,
+    candidates: &mut HashSet<ContentHash>,
+    stats: &mut ScanStats,
+) -> AppResult<()> {
+    let hashes: Vec<&str> = candidates.iter().map(ContentHash::as_str).collect();
+    stats.batches += 1;
+    let referenced: HashSet<String> =
+        sqlx::query_scalar("SELECT DISTINCT content_hash FROM photos WHERE content_hash = ANY($1)")
+            .bind(&hashes)
+            .fetch_all(pool)
+            .await?
+            .into_iter()
+            .collect();
+    stats.referenced += referenced.len();
+    for hash in candidates.drain() {
+        if referenced.contains(hash.as_str()) {
+            continue;
+        }
+        stats.locked += 1;
+        // The batch snapshot only skips work. The content lock and a fresh
+        // reference check are required before touching any file.
+        match cleanup::clean_content(pool, root, hash.as_str(), Some(cutoff)).await {
+            Ok(removed) => stats.removed += removed,
+            Err(_) => stats.errors += 1,
         }
     }
     Ok(())
@@ -97,7 +171,8 @@ pub(super) fn remove_older_than(
     root: &Path,
     hash: &ContentHash,
     cutoff: SystemTime,
-) -> io::Result<()> {
+) -> io::Result<usize> {
+    let mut removed = 0;
     let paths: [PathBuf; 4] = [
         storage::original_path(root, hash),
         storage::variant_path(root, hash, VariantKind::Thumb),
@@ -122,12 +197,13 @@ pub(super) fn remove_older_than(
         };
         if metadata.is_file() && metadata.modified()? < cutoff {
             match std::fs::remove_file(path) {
+                Ok(()) => removed += 1,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                result => result?,
+                Err(error) => return Err(error),
             }
         }
     }
-    Ok(())
+    Ok(removed)
 }
 
 fn internal(error: io::Error) -> AppError {

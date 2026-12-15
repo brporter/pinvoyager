@@ -220,20 +220,24 @@ run immediately and every minute, independent of discovery.
 `photos/orphans.rs::sweep` scans both `originals` and
 `variants` for canonical content-hash files whose modification time is **more than
 24 hours old**. It finds variants even when their original is missing. Files exactly
-24 hours old or newer remain. For each candidate, `cleanup::clean_content` acquires
-the same content lock used by upload and conversion, then checks for **any** photo
-row referencing that hash, including pending and failed photos. Referenced content
-remains. Otherwise, `orphans::remove_older_than` rechecks each file's age and removes
+24 hours old or newer remain. The scan checks up to 256 distinct hashes in one
+indexed query and skips hashes with a photo row. For each remaining candidate,
+`cleanup::clean_content` acquires the same content lock used by upload and
+conversion, then checks again for **any** photo row referencing that hash,
+including pending and failed photos. `orphans::remove_older_than` then rechecks
+each unreferenced file's age and removes
 only eligible regular files while the blocking task retains the transaction and lock.
 A new upload that adopts the bytes before cleanup gets the lock protects them;
 a file replaced with recent bytes is also preserved.
 
 The scan skips symlinks, directories named like files, unknown filenames, and files
 outside their expected shard paths. It streams directory entries using Tokio's
-filesystem operations and retains only shard directory paths between reads. Scan
-work scales with stored files; it does not load the entire tree into memory.
-Individual database/removal failures are logged and leave files for the next scan;
-scan failures propagate to maintenance for logging and retry. The API container
+filesystem operations and retains shard directory paths and one batch between
+reads. A failed batch lookup ends the pass before any cleanup in that batch.
+Each pass logs aggregate entries, paths, queries, reference skips, locked
+rechecks, removals, errors, and duration. The event timestamp and completion flag
+identify the last completed pass. Minute maintenance reports due deletions and
+the age of the oldest due record. The API container
 configures `/data`; Compose mounts its persistent `uploads` volume there.
 
 ## Authorized delivery

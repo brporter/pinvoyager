@@ -35,7 +35,7 @@ const SHARD_WIDTH: usize = 2;
 const HASH_CHUNK_BYTES: usize = 64 * 1024;
 
 /// Hex-encoded SHA-256 of the original bytes. The dedup key and the path stem.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ContentHash(String);
 
 impl TryFrom<String> for ContentHash {
