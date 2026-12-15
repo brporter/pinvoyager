@@ -159,6 +159,33 @@ fn write_aged(path: &Path, age: std::time::Duration) {
 }
 
 #[sqlx::test]
+async fn minute_sweep_leaves_orphan_discovery_to_its_own_timer(pool: PgPool) {
+    let scratch = ScratchDir::new("independent-cleanup");
+    let age = std::time::Duration::from_secs(48 * 60 * 60);
+    let orphan = ContentHash::try_from("a".repeat(64)).expect("orphan hash");
+    let scheduled = ContentHash::try_from("b".repeat(64)).expect("scheduled hash");
+    let orphan_path = storage::original_path(scratch.path(), &orphan);
+    let scheduled_path = storage::original_path(scratch.path(), &scheduled);
+    write_aged(&orphan_path, age);
+    write_aged(&scheduled_path, age);
+    let mut tx = pool.begin().await.expect("deletion transaction");
+    schedule(&mut tx, scheduled.as_str())
+        .await
+        .expect("schedule");
+    tx.commit().await.expect("commit");
+
+    sweep_due(&pool, scratch.path())
+        .await
+        .expect("minute sweep");
+
+    assert!(!scheduled_path.exists());
+    assert!(
+        orphan_path.exists(),
+        "minute maintenance must skip orphan discovery"
+    );
+}
+
+#[sqlx::test]
 async fn orphan_sweep_removes_old_unreferenced_files_only(pool: PgPool) {
     use std::time::Duration;
     let scratch = ScratchDir::new("orphans");

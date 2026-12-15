@@ -29,6 +29,7 @@ pub const STATUS_FAILED: &str = "failed";
 
 /// Page size for each periodic pending-photo scan. Every page is visited.
 const RECOVERY_LIMIT: i64 = 1_000;
+const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60);
 
 /// One photo awaiting variants.
 #[derive(Debug, Clone)]
@@ -143,16 +144,36 @@ pub fn spawn(pool: PgPool, config: Arc<Config>) -> VariantQueue {
     let recovery_pool = pool.clone();
     let recovery_sender = sender.clone();
     let recovery_stop = stopped.clone();
+    let orphan_pool = pool.clone();
+    let orphan_root = config.photos.storage_root.clone();
+    let orphan_stop = stopped.clone();
+    let orphan_interval =
+        Duration::from_secs(config.photos.orphan_scan_interval_secs).max(MAINTENANCE_INTERVAL);
     let task = tokio::spawn(async move {
-        // Own recovery, cleanup, and dispatch so shutdown cancels all three.
-        // Cleanup has its own timer and never waits for conversion queue capacity.
+        // Slow filesystem discovery cannot delay due deletions or block recovery.
         let mut tasks = JoinSet::new();
-        tasks.spawn(periodically(recovery_stop, async move || {
-            recover(recovery_pool.clone(), recovery_sender.clone()).await;
-        }));
-        tasks.spawn(periodically(maintenance_stop, async move || {
-            maintain(&maintenance_pool, &maintenance_config).await;
-        }));
+        tasks.spawn(periodically(
+            recovery_stop,
+            Duration::ZERO,
+            MAINTENANCE_INTERVAL,
+            async move || recover(recovery_pool.clone(), recovery_sender.clone()).await,
+        ));
+        tasks.spawn(periodically(
+            maintenance_stop,
+            Duration::ZERO,
+            MAINTENANCE_INTERVAL,
+            async move || maintain(&maintenance_pool, &maintenance_config).await,
+        ));
+        tasks.spawn(periodically(
+            orphan_stop,
+            Duration::from_secs(rand::random_range(5..=15)),
+            orphan_interval,
+            async move || {
+                if let Err(error) = super::orphans::sweep(&orphan_pool, &orphan_root).await {
+                    tracing::warn!(%error, "orphan discovery will retry on the next pass");
+                }
+            },
+        ));
         tasks.spawn(dispatch_owned(pool, config, receiver, permits, stopped));
         while tasks.join_next().await.is_some() {}
     });
@@ -166,10 +187,14 @@ pub fn spawn(pool: PgPool, config: Arc<Config>) -> VariantQueue {
     }
 }
 
-/// Runs immediately and every minute, without overlapping passes. A shutdown
-/// signal cancels the current pass, including a wait for queue capacity.
-async fn periodically(mut stopped: watch::Receiver<bool>, mut work: impl AsyncFnMut()) {
-    let mut interval = tokio::time::interval(Duration::from_secs(60));
+/// Run one pass at a time, skipping missed ticks. Shutdown cancels the pass.
+async fn periodically(
+    mut stopped: watch::Receiver<bool>,
+    delay: Duration,
+    cadence: Duration,
+    mut work: impl AsyncFnMut(),
+) {
+    let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + delay, cadence);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
@@ -202,7 +227,7 @@ async fn maintain(pool: &PgPool, config: &Config) {
     if let Err(error) = crate::voyages::publication::sweep(pool).await {
         tracing::warn!(%error,"publication reconciliation will be retried");
     }
-    if let Err(error) = super::cleanup::sweep(pool, &config.photos.storage_root).await {
+    if let Err(error) = super::cleanup::sweep_due(pool, &config.photos.storage_root).await {
         tracing::warn!(%error, "file cleanup will be retried");
     }
     if let Err(error) = crate::accounts::deletion::sweep(pool).await {

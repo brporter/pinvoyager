@@ -211,7 +211,13 @@ and the filesystem do not share a transaction, so a failed insert, canceled requ
 or process crash can leave an original without a photo row. This ordering is
 intentional: an accepted photo must already have its original bytes on disk.
 
-After queued deletions, `photos/orphans.rs::sweep` scans both `originals` and
+The worker starts orphan discovery 5–15 seconds after startup and then runs it
+hourly by default. Set `PINVOYAGER__PHOTOS__ORPHAN_SCAN_INTERVAL_SECS` to change
+the interval, with a 60-second minimum. One scan runs at a time. Signaling the
+worker to stop cancels the scan. Queued deletions and temporary cleanup still
+run immediately and every minute, independent of discovery.
+
+`photos/orphans.rs::sweep` scans both `originals` and
 `variants` for canonical content-hash files whose modification time is **more than
 24 hours old**. It finds variants even when their original is missing. Files exactly
 24 hours old or newer remain. For each candidate, `cleanup::clean_content` acquires

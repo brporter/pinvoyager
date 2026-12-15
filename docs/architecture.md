@@ -200,7 +200,7 @@ so another upload can adopt shared bytes safely. Failed removal stays queued
 for retry. Maintenance selects at most 1,000 due cleanup records per pass and defers
 failed attempts for 60 seconds, allowing newer records to progress. Uploads write
 original bytes before inserting the photo row. A failed insert,
-cancellation, or crash can leave unreferenced files. After queued deletions,
+cancellation, or crash can leave unreferenced files. On a separate hourly timer,
 `photos/orphans.rs::sweep` scans canonical original and variant paths and removes
 unreferenced regular files more than 24 hours old. It rechecks references and each
 file's modification time under the content lock; recent files and shared bytes

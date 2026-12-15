@@ -16,6 +16,7 @@ fn serde_applies_defaults_to_optional_configuration_sections() {
     assert_eq!(photos.upload_rate_per_minute, 60);
     assert_eq!(photos.variant_queue_depth, 256);
     assert_eq!(photos.variant_concurrency, 4);
+    assert_eq!(photos.orphan_scan_interval_secs, 3_600);
     assert_eq!(photos.webp_quality, 82.0);
 
     let session: SessionConfig = serde_json::from_str("{}").expect("session defaults");

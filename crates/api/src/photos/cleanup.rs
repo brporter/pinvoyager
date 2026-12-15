@@ -63,10 +63,9 @@ pub(super) async fn clean_content(
     Ok(())
 }
 
-/// Sweeps temporary files, attempts at most 1,000 due deletion records, then
-/// scans stored content for unreferenced files older than one day. Later passes
-/// retry failures and drain remaining records. Database and scan errors propagate.
-pub async fn sweep(pool: &PgPool, root: &Path) -> AppResult<()> {
+/// Sweeps temporary files and attempts at most 1,000 due deletion records.
+/// Later passes retry failures and drain remaining records.
+pub(super) async fn sweep_due(pool: &PgPool, root: &Path) -> AppResult<()> {
     if let Err(error) = super::temporary::sweep(root).await {
         tracing::warn!(%error, "stale temporary upload cleanup will be retried");
     }
@@ -83,6 +82,12 @@ pub async fn sweep(pool: &PgPool, root: &Path) -> AppResult<()> {
             tracing::warn!(%error, "photo cleanup will be retried after 60 seconds");
         }
     }
+    Ok(())
+}
+
+/// Runs both cleanup passes on demand.
+pub async fn sweep(pool: &PgPool, root: &Path) -> AppResult<()> {
+    sweep_due(pool, root).await?;
     super::orphans::sweep(pool, root).await
 }
 

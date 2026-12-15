@@ -76,6 +76,9 @@ pub struct PhotosConfig {
     /// of the number of queued jobs.
     pub variant_concurrency: usize,
 
+    /// Seconds between scans for abandoned originals and variants (minimum 60).
+    pub orphan_scan_interval_secs: u64,
+
     /// Quality for the lossy WebP variants, 0–100.
     pub webp_quality: f32,
 }
@@ -286,6 +289,7 @@ impl Default for PhotosConfig {
             // saturating every core with image work makes the service
             // unresponsive in exactly the way D8 warns about.
             variant_concurrency: 4,
+            orphan_scan_interval_secs: 3_600,
             // Default lossy WebP quality, clamped to 0–100 by the encoder.
             webp_quality: 82.0,
         }
