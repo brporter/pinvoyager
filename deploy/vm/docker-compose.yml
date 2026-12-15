@@ -19,6 +19,12 @@ services:
       db:
         condition: service_healthy
     stop_grace_period: 75s
+    healthcheck:
+      interval: 60s
+      timeout: 3s
+      retries: 3
+      start_period: 15s
+      start_interval: 5s
     volumes:
       - uploads:/data
     labels:
@@ -30,6 +36,12 @@ services:
   frontend:
     image: ${PINVOYAGER_WEB_IMAGE:-ghcr.io/brporter/pinvoyager-web:latest}
     restart: unless-stopped
+    healthcheck:
+      interval: 60s
+      timeout: 3s
+      retries: 3
+      start_period: 15s
+      start_interval: 5s
     labels:
       com.centurylinklabs.watchtower.enable: "${PINVOYAGER_WEB_WATCHTOWER:-true}"
     networks:
@@ -47,10 +59,11 @@ services:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U pinvoyager -d pinvoyager"]
-      interval: 5s
+      interval: 30s
       timeout: 5s
       retries: 10
-      start_period: 10s
+      start_period: 30s
+      start_interval: 5s
 volumes:
   pgdata:
   uploads:
