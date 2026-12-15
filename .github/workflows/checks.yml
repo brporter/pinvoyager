@@ -57,7 +57,18 @@ jobs:
         with:
           toolchain: 1.99.1
           components: rustfmt, clippy, llvm-tools-preview
-      - run: sudo apt-get update && sudo apt-get install -y libheif-dev libheif-plugin-libde265 libwebp-dev libimage-exiftool-perl pkg-config
+      - name: Install native image dependencies from Ubuntu
+        run: |
+          # A failure on an unrelated preinstalled package feed must not block publication.
+          sources=$(mktemp -d)
+          for file in /etc/apt/sources.list.d/ubuntu*.{list,sources}; do
+            if [[ -f "$file" ]]; then
+              cp "$file" "$sources/"
+            fi
+          done
+          sudo apt-get -o "Dir::Etc::sourceparts=$sources" update
+          sudo apt-get -o "Dir::Etc::sourceparts=$sources" install -y \
+            libheif-dev libheif-plugin-libde265 libwebp-dev libimage-exiftool-perl pkg-config
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
