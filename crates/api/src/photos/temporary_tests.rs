@@ -4,7 +4,7 @@ use crate::photos::decode::testutil::ScratchDir;
 #[tokio::test]
 async fn a_blocking_probe_keeps_its_upload_alive_until_it_finishes() {
     let scratch = ScratchDir::new("temporary-lease");
-    let (lease, writer) = TemporaryUpload::create(scratch.path())
+    let (lease, writer) = TemporaryUpload::create(scratch.path(), None)
         .await
         .expect("temporary");
     let path = lease.path().to_owned();
@@ -36,7 +36,7 @@ async fn a_blocking_probe_keeps_its_upload_alive_until_it_finishes() {
 async fn creation_and_sweep_errors_are_returned_and_missing_directories_are_allowed() {
     let scratch = ScratchDir::new("temporary-errors");
     assert!(
-        TemporaryUpload::create(&scratch.path().join("missing"))
+        TemporaryUpload::create(&scratch.path().join("missing"), None)
             .await
             .is_err()
     );

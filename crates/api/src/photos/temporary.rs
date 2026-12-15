@@ -11,6 +11,8 @@ use std::{
 
 use crate::{blocking::run_blocking_infallible, error::AppResult};
 
+use super::budget::Reservation;
+
 const STALE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 
 #[derive(Clone)]
@@ -20,13 +22,17 @@ struct Lease {
     path: PathBuf,
     file: Option<File>,
     runtime: tokio::runtime::Handle,
+    reservation: Option<Reservation>,
 }
 
 impl TemporaryUpload {
     /// Creates and locks a unique file off the runtime worker threads. The writer
     /// shares its file description with the lease; clones keep the file alive during blocking probes.
     /// Creation, locking, and descriptor-cloning errors propagate to the caller.
-    pub(crate) async fn create(directory: &Path) -> AppResult<(Self, tokio::fs::File)> {
+    pub(crate) async fn create(
+        directory: &Path,
+        reservation: Option<Reservation>,
+    ) -> AppResult<(Self, tokio::fs::File)> {
         let path = directory.join(format!("{}.part", uuid::Uuid::now_v7()));
         let runtime = tokio::runtime::Handle::current();
         let (lease, writer) = run_blocking_infallible(move || {
@@ -39,6 +45,7 @@ impl TemporaryUpload {
                 path,
                 file: Some(file),
                 runtime,
+                reservation,
             }));
             let file = lease.0.file.as_ref().expect("new lease owns its file");
             file.lock()?;
@@ -46,7 +53,7 @@ impl TemporaryUpload {
             Ok::<_, io::Error>((lease, writer))
         })
         .await?
-        .map_err(|error| crate::AppError::Internal(Box::new(error)))?;
+        .map_err(crate::AppError::from_storage)?;
         Ok((lease, tokio::fs::File::from_std(writer)))
     }
 
@@ -59,10 +66,12 @@ impl Drop for Lease {
     fn drop(&mut self) {
         let path = self.path.clone();
         let file = self.file.take();
+        let reservation = self.reservation.take();
         // Keep the lock until removal finishes. Runtime shutdown may prevent this
         // task from starting; the next maintenance sweep handles that abandoned file.
         self.runtime.spawn_blocking(move || {
             let _lock = file;
+            let _reservation = reservation;
             if let Err(error) = remove_if_present(&path) {
                 tracing::warn!(%error, "temporary upload cleanup will be retried by maintenance");
             }

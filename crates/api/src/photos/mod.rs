@@ -24,6 +24,7 @@
 //! the runtime and times out unrelated requests. Everything goes through
 //! [`crate::blocking::run_blocking`].
 
+pub(crate) mod budget;
 pub mod cleanup;
 pub mod decode;
 pub mod exif;

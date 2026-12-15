@@ -59,6 +59,9 @@ pub struct PhotosConfig {
     /// Rejects an oversized declared length before reading; also enforced while streaming.
     pub max_upload_bytes: u64,
 
+    /// Free bytes to preserve on the photo filesystem. Zero disables admission checks.
+    pub storage_floor_bytes: u64,
+
     /// Maximum decoded pixel count in decimal megapixels. Checked from image
     /// headers before decoding the full pixel buffer.
     pub max_megapixels: u32,
@@ -280,6 +283,7 @@ impl Default for PhotosConfig {
             storage_root: PathBuf::from("data"),
             // 25 MiB maximum upload request size.
             max_upload_bytes: 25 * 1024 * 1024,
+            storage_floor_bytes: 0,
             // Reject images over 100 million pixels before full decoding.
             max_megapixels: 100,
             upload_rate_per_minute: 60,

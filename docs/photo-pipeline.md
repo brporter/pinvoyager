@@ -165,6 +165,15 @@ restart. See [shutdown order](architecture.md#startup-request-handling-and-shutd
 
 ## Storage and deletion
 
+The VM upload path preserves a 5 GiB floor on the photo filesystem. Before
+staging each file, the API reserves room for its request bytes and variants.
+Pending photo rows contribute to the estimate after a restart. Cancelled
+uploads release their reservation with the temporary file lease. When space
+or inodes run short, new uploads receive HTTP 507 with an
+`insufficient_storage` error. Photo reads and deletes still use their normal
+paths. This budget assumes a single API replica and one photo filesystem.
+Set `PINVOYAGER__PHOTOS__STORAGE_FLOOR_BYTES` to configure the floor.
+
 ```text
 storage_root/
   tmp/{uuid}.part

@@ -23,6 +23,7 @@ pub struct AppState {
     /// happens off the request path (D8).
     pub variants: VariantQueue,
     pub account_storage: Arc<crate::photos::account_storage::AccountStorage>,
+    pub(crate) storage_budget: Arc<crate::photos::budget::StorageBudget>,
 }
 
 impl AppState {
@@ -42,6 +43,7 @@ impl AppState {
             providers: Arc::new(providers),
             variants,
             account_storage: Arc::default(),
+            storage_budget: Arc::default(),
         }
     }
 }

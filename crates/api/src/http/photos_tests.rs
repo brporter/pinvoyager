@@ -22,6 +22,40 @@ async fn failed_upload_cleanup_logs_when_the_temporary_path_is_a_directory() {
     assert!(path.is_dir(), "cleanup does not remove a directory");
 }
 
+#[sqlx::test]
+async fn upload_returns_a_specific_error_before_staging_when_disk_is_full(pool: PgPool) {
+    let scratch = crate::photos::decode::testutil::ScratchDir::new("upload-space");
+    let mut state = test_state_with(
+        pool,
+        scratch.path().to_path_buf(),
+        crate::photos::worker::VariantQueue::detached(),
+    );
+    Arc::get_mut(&mut state.config)
+        .expect("private config")
+        .photos
+        .storage_floor_bytes = u64::MAX;
+    let bytes = multipart_body("pv", &[("files", Some("photo.jpg"), b"fixture")]);
+    let mut multipart = reader("pv", bytes, 1 << 20).await;
+    let mut field = multipart.next_field().await.expect("part").expect("file");
+    let error = stage_part(&state, &mut field, scratch.path())
+        .await
+        .err()
+        .expect("full disk");
+    let response = error.into_response();
+    assert_eq!(response.status(), StatusCode::INSUFFICIENT_STORAGE);
+    let body = axum::body::to_bytes(response.into_body(), 1024)
+        .await
+        .expect("body");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body).expect("JSON")["code"],
+        "insufficient_storage"
+    );
+    assert_eq!(
+        std::fs::read_dir(scratch.path()).expect("storage").count(),
+        0
+    );
+}
+
 /// A state whose pool is lazy and never connects. Enough to prove routing
 /// and every check that happens before a query.
 fn test_state() -> AppState {

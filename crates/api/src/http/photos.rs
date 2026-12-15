@@ -270,7 +270,18 @@ async fn stage_part(
     multipart: &mut Field<'_>,
     temp_dir: &FsPath,
 ) -> Result<StagedPhoto, Rejection> {
-    let (temporary, file) = crate::photos::temporary::TemporaryUpload::create(temp_dir).await?;
+    let limits = &state.config.photos;
+    let reservation = state
+        .storage_budget
+        .reserve(
+            &state.pool,
+            temp_dir,
+            limits.storage_floor_bytes,
+            limits.max_upload_bytes,
+        )
+        .await?;
+    let (temporary, file) =
+        crate::photos::temporary::TemporaryUpload::create(temp_dir, reservation).await?;
     match receive_part(state, multipart, file).await {
         Ok((format, byte_size)) => Ok(StagedPhoto {
             temporary,
@@ -1099,9 +1110,8 @@ impl From<PhotoError> for Rejection {
             }
             // Ours, not the caller's: the bytes were fine and something on this
             // side failed to handle them.
-            PhotoError::Unencodable(_) | PhotoError::Storage(_) => {
-                Rejection::App(AppError::Internal(Box::new(err)))
-            }
+            PhotoError::Storage(error) => Rejection::App(AppError::from_storage(error)),
+            PhotoError::Unencodable(_) => Rejection::App(AppError::Internal(Box::new(err))),
         }
     }
 }

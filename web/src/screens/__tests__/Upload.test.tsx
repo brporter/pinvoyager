@@ -138,6 +138,10 @@ describe("reasonFor", () => {
     expect(reasonFor(apiError(422, "unprocessable_image"), file).retryable).toBe(false);
 
     expect(reasonFor(apiError(429, "rate_limited"), file).retryable).toBe(true);
+    expect(reasonFor(apiError(507, "insufficient_storage"), file)).toEqual({
+      message: "Photo storage is temporarily full. Try again later.",
+      retryable: true,
+    });
     expect(reasonFor(new NetworkError("offline", null), file).retryable).toBe(true);
   });
 

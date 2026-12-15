@@ -97,6 +97,9 @@ export function reasonFor(error: unknown, file: File): Failure {
         retryable: false,
       };
 
+    case "insufficient_storage":
+      return { message: "Photo storage is temporarily full. Try again later.", retryable: true };
+
     default:
       return {
         message:

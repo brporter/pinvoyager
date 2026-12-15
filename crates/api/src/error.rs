@@ -45,6 +45,9 @@ pub enum AppError {
     #[error("service unavailable")]
     ServiceUnavailable,
 
+    #[error("photo storage is full")]
+    InsufficientStorage,
+
     #[error("database error")]
     Database(#[from] sqlx::Error),
 
@@ -65,6 +68,15 @@ impl AppError {
         }
     }
 
+    pub(crate) fn from_storage(error: std::io::Error) -> Self {
+        match error.kind() {
+            std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded => {
+                Self::InsufficientStorage
+            }
+            _ => Self::internal(error),
+        }
+    }
+
     /// Status plus a stable machine-readable code.
     ///
     /// The codes are part of the API surface — clients are expected to branch
@@ -82,6 +94,9 @@ impl AppError {
             AppError::RateLimited { .. } => (StatusCode::TOO_MANY_REQUESTS, "rate_limited"),
             AppError::ServiceUnavailable => {
                 (StatusCode::SERVICE_UNAVAILABLE, "service_unavailable")
+            }
+            AppError::InsufficientStorage => {
+                (StatusCode::INSUFFICIENT_STORAGE, "insufficient_storage")
             }
             // D8: pool exhaustion is not an internal fault, it is load. It is
             // retryable, the client should be told so, and it should not be
@@ -115,6 +130,9 @@ impl AppError {
             }
             AppError::PreconditionFailed => {
                 "This voyage changed. Review the current version before saving."
+            }
+            AppError::InsufficientStorage => {
+                "Photo storage is temporarily full. Try uploading again later."
             }
             _ => match self.status_and_code().0 {
                 StatusCode::SERVICE_UNAVAILABLE => {
