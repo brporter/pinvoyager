@@ -114,8 +114,10 @@ where
             biased;
             () = &mut shutdown => break,
             _ = connections.join_next(), if !connections.is_empty() => {},
-            (socket, _) = axum::serve::Listener::accept(&mut listener) => {
-                let service = hyper_util::service::TowerToHyperService::new(routes.clone());
+            (socket, peer) = axum::serve::Listener::accept(&mut listener) => {
+                let service = hyper_util::service::TowerToHyperService::new(
+                    routes.clone().layer(axum::Extension(axum::extract::ConnectInfo(peer))),
+                );
                 let mut stopped = stopped.clone();
                 connections.spawn(async move {
                     let builder = hyper::server::conn::http1::Builder::new();

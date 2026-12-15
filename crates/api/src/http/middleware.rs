@@ -6,13 +6,13 @@
 //! "Reference 7f3a-2b91" error screen actually useful — the user quotes it and
 //! it finds the log.
 
-use std::time::Duration;
+use std::{net::SocketAddr, time::Duration};
 
 use axum::Router;
 use axum::body::Body;
-use axum::http::{HeaderValue, Request, StatusCode};
+use axum::http::{HeaderValue, Method, Request, StatusCode};
 use axum::{
-    extract::{MatchedPath, State},
+    extract::{ConnectInfo, MatchedPath, State},
     middleware::{Next, from_fn_with_state},
     response::{IntoResponse, Response},
 };
@@ -33,6 +33,10 @@ use crate::config::ServerConfig;
 /// also enforce their configured request limit; buffered JSON extractors use
 /// axum's smaller default limit.
 const MAX_REQUEST_BODY_BYTES: usize = 32 * 1024 * 1024;
+const SLOW_LIVENESS: Duration = Duration::from_secs(1);
+
+#[derive(Clone, Copy)]
+struct LocalLiveness;
 
 /// Applies the middleware stack. Order matters: request id is outermost so
 /// that even a rejection from an inner layer carries one.
@@ -55,9 +59,11 @@ pub fn apply(router: Router, config: &ServerConfig) -> Router {
                     |response: &axum::http::Response<Body>,
                      latency: Duration,
                      span: &tracing::Span| {
-                        DefaultOnResponse::new()
-                            .level(Level::INFO)
-                            .on_response(response, latency, span);
+                        if log_response(response, latency) {
+                            DefaultOnResponse::new()
+                                .level(Level::INFO)
+                                .on_response(response, latency, span);
+                        }
                         span.record("http.response.status_code", response.status().as_u16());
                         if response.status().is_server_error() {
                             span.record("otel.status_code", "ERROR");
@@ -105,6 +111,7 @@ async fn timeout_request(
     request: Request<Body>,
     next: Next,
 ) -> Response {
+    let local_liveness = is_local_liveness(&request);
     let upload = request.method() == axum::http::Method::POST
         && request
             .extensions()
@@ -120,7 +127,7 @@ async fn timeout_request(
     } else {
         request
     };
-    match tokio::time::timeout(
+    let mut response = match tokio::time::timeout(
         if upload {
             deadlines.upload
         } else {
@@ -132,7 +139,29 @@ async fn timeout_request(
     {
         Ok(response) => response,
         Err(_) => StatusCode::REQUEST_TIMEOUT.into_response(),
+    };
+    if local_liveness {
+        response.extensions_mut().insert(LocalLiveness);
     }
+    response
+}
+
+fn is_local_liveness(request: &Request<Body>) -> bool {
+    request.method() == Method::GET
+        && request
+            .uri()
+            .path_and_query()
+            .is_some_and(|path| path == "/health")
+        && request
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .is_some_and(|ConnectInfo(peer)| peer.ip().is_loopback())
+}
+
+fn log_response(response: &axum::http::Response<Body>, latency: Duration) -> bool {
+    response.status() != StatusCode::OK
+        || latency >= SLOW_LIVENESS
+        || response.extensions().get::<LocalLiveness>().is_none()
 }
 
 /// Builds the per-request span.
@@ -189,5 +218,44 @@ impl MakeRequestId for MakeRequestUuidV7 {
         HeaderValue::from_str(&Uuid::now_v7().to_string())
             .ok()
             .map(RequestId::new)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_quick_successful_loopback_liveness_is_quiet() {
+        for (method, path, peer, probe) in [
+            (Method::GET, "/health", Some("127.0.0.1:1234"), true),
+            (Method::GET, "/health", Some("[::1]:1234"), true),
+            (Method::GET, "/health", Some("192.0.2.5:1234"), false),
+            (Method::GET, "/health", None, false),
+            (Method::GET, "/health?x=1", Some("127.0.0.1:1234"), false),
+            (Method::GET, "/healthcheck", Some("127.0.0.1:1234"), false),
+            (Method::GET, "/auth/callback", Some("127.0.0.1:1234"), false),
+            (Method::HEAD, "/health", Some("127.0.0.1:1234"), false),
+        ] {
+            let mut request = Request::builder()
+                .method(method)
+                .uri(path)
+                .header("x-forwarded-for", "127.0.0.1")
+                .body(Body::empty())
+                .expect("request fixture");
+            if let Some(peer) = peer {
+                request.extensions_mut().insert(ConnectInfo(
+                    peer.parse::<SocketAddr>().expect("peer fixture"),
+                ));
+            }
+            assert_eq!(is_local_liveness(&request), probe);
+        }
+        let mut response = axum::http::Response::new(Body::empty());
+        assert!(log_response(&response, Duration::ZERO));
+        response.extensions_mut().insert(LocalLiveness);
+        assert!(!log_response(&response, Duration::ZERO));
+        assert!(log_response(&response, SLOW_LIVENESS));
+        *response.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+        assert!(log_response(&response, Duration::ZERO));
     }
 }
