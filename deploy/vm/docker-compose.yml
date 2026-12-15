@@ -1,7 +1,7 @@
 name: pinvoyager
 services:
   api:
-    image: ghcr.io/brporter/pinvoyager-api:latest
+    image: ${PINVOYAGER_API_IMAGE:-ghcr.io/brporter/pinvoyager-api:latest}
     restart: unless-stopped
     env_file: .env
     environment:
@@ -22,16 +22,16 @@ services:
     volumes:
       - uploads:/data
     labels:
-      com.centurylinklabs.watchtower.enable: "true"
+      com.centurylinklabs.watchtower.enable: "${PINVOYAGER_API_WATCHTOWER:-true}"
     networks:
       default: {}
       web:
         aliases: [pinvoyager-api]
   frontend:
-    image: ghcr.io/brporter/pinvoyager-web:latest
+    image: ${PINVOYAGER_WEB_IMAGE:-ghcr.io/brporter/pinvoyager-web:latest}
     restart: unless-stopped
     labels:
-      com.centurylinklabs.watchtower.enable: "true"
+      com.centurylinklabs.watchtower.enable: "${PINVOYAGER_WEB_WATCHTOWER:-true}"
     networks:
       web:
         aliases: [pinvoyager-web]
