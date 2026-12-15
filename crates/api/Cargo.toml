@@ -82,6 +82,7 @@ rust_decimal = { version = "1.42.1", features = ["db-postgres"] }
 tokio-util = { version = "0.7.19", features = ["io"] }
 
 [dev-dependencies]
+tokio = { version = "1.53.1", features = ["test-util"] }
 opentelemetry_sdk = { version = "0.31", default-features = false, features = ["trace", "testing"] }
 reqwest = { version = "0.12", default-features = false, features = [
     "json",

@@ -396,6 +396,39 @@ async fn a_shutdown_deadline_aborts_the_owned_task() {
     assert!(abort.is_finished());
 }
 
+#[tokio::test(start_paused = true)]
+async fn discovery_waits_for_startup_and_does_not_overlap_after_missed_ticks() {
+    let (stop, stopped) = watch::channel(false);
+    let (seen, mut starts) = mpsc::unbounded_channel();
+    let finish = Arc::new(tokio::sync::Notify::new());
+    let release = finish.clone();
+    let run = tokio::spawn(periodically(
+        stopped,
+        Duration::from_secs(10),
+        Duration::from_secs(60),
+        async move || {
+            seen.send(tokio::time::Instant::now()).expect("pass start");
+            release.notified().await;
+        },
+    ));
+
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_secs(9)).await;
+    assert!(starts.try_recv().is_err());
+    let first = starts.recv().await.expect("startup pass");
+    tokio::time::advance(Duration::from_secs(185)).await;
+    assert!(starts.try_recv().is_err(), "running pass is single flight");
+
+    finish.notify_one();
+    let next = starts.recv().await.expect("pass after the stall");
+    assert!(next - first >= Duration::from_secs(185));
+    finish.notify_one();
+    let after_skip = starts.recv().await.expect("next scheduled pass");
+    assert!(after_skip > next, "missed ticks do not replay in a burst");
+    stop.send(true).expect("shutdown");
+    run.await.expect("shutdown interrupts an active pass");
+}
+
 #[tokio::test]
 async fn maintenance_and_processing_tolerate_a_closed_database() {
     let pool = PgPoolOptions::new()
