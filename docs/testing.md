@@ -37,7 +37,8 @@ npm --prefix web run build
 ```
 
 `cargo coverage` is the alias in `.cargo/config.toml` and requires
-`cargo-llvm-cov`. It fails below 95% lines, functions, or regions. Stable Rust
+`cargo-llvm-cov`. CI uses Rust 1.99.1 and cargo-llvm-cov 0.9.1. Use these versions
+for comparable LLVM region counts when testing locally. It fails below 95% lines, functions, or regions. Stable Rust
 does not provide the nightly branch instrumentation; meaningful conditionals
 require tests for both outcomes. Frontend coverage requires 95% statements,
 branches, functions, and lines across production TypeScript modules. Its

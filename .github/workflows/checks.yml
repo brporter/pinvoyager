@@ -52,14 +52,16 @@ jobs:
       SQLX_OFFLINE: 'true'
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      # Keep LLVM region accounting comparable with the recorded baseline.
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.99.1
           components: rustfmt, clippy, llvm-tools-preview
       - run: sudo apt-get update && sudo apt-get install -y libheif-dev libheif-plugin-libde265 libwebp-dev libimage-exiftool-perl pkg-config
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo install cargo-llvm-cov --locked
+      - run: cargo install cargo-llvm-cov --version 0.9.1 --locked
       - run: cargo coverage -- --test-threads=1
       - name: Verify release authentication and operator CLI
         run: cargo test --release --test auth_build_mode --test admin_cli
