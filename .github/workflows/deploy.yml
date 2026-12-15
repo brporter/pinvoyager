@@ -1,4 +1,4 @@
-name: Deploy to Production
+name: Publish container images
 on:
   push:
     branches: [main]
@@ -36,6 +36,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Build and publish
+        id: publish
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -49,3 +50,5 @@ jobs:
             VITE_TILE_URL=${{ vars.VITE_TILE_URL }}
           cache-from: type=gha,scope=${{ matrix.image }}
           cache-to: type=gha,mode=max,scope=${{ matrix.image }}
+      - name: Record release candidate
+        run: echo 'ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}@${{ steps.publish.outputs.digest }}' >> "$GITHUB_STEP_SUMMARY"

@@ -24,16 +24,16 @@ The browser fetches tiles directly; preserve the visible attribution required
 by the chosen provider. The current UI displays OpenStreetMap attribution.
 See [tile behavior](osm-tile-policy.md) and constraint D4.
 
-Both GHCR packages must be public so the existing VM Watchtower can pull them
-anonymously. GitHub Actions pushes with its automatic `GITHUB_TOKEN`; no SSH or
-registry secret is required by the workflow. Watchtower notices new `latest`
-images within approximately five minutes and recreates the labeled application
-containers. PostgreSQL has no Watchtower label. API and frontend updates happen
-independently; endpoint changes must remain compatible during the transition.
+CI publishes image candidates to GHCR. Copy the digest from the successful
+workflow summary into `pinvoyager.api`, `pinvoyager.frontend` in [shared/images.json](https://github.com/brporter/shared/blob/main/images.json).
+Merge a separate PR there to deploy. Publishing a tag leaves production unchanged.
+[Shared](https://github.com/brporter/shared) owns production Compose files, routes and rollback.
+
+Keep the API and frontend compatible during independent upgrades.
 
 ## VM configuration
 
-`deploy/vm/docker-compose.yml` defines the stack under `/opt/pinvoyager`.
+The shared Pinvoyager Compose template defines the stack under `/opt/pinvoyager`.
 The external Docker network `web` connects the two application containers to
 shared Caddy under aliases `pinvoyager-api` and `pinvoyager-web`. PostgreSQL is
 on the stack's private default network. No Pinvoyager port is published on the
@@ -49,22 +49,7 @@ provider credentials the public site starts, but users cannot sign in. Secure
 session cookies are enabled and development login is disabled; the latter is
 also absent from the release binary.
 
-Copy the production Compose file to `/opt/pinvoyager/docker-compose.yml`, then:
-
-```sh
-cd /opt/pinvoyager
-sudo docker compose pull
-sudo docker compose up -d --wait
-sudo docker compose ps
-```
-
-Append the sites from `deploy/vm/Caddyfile` to `/opt/shared/Caddyfile`. Validate
-before reloading the running proxy:
-
-```sh
-sudo docker exec shared-caddy-1 caddy validate --config /etc/caddy/Caddyfile
-sudo docker exec shared-caddy-1 caddy reload --config /etc/caddy/Caddyfile
-```
+Render the production stack with the shared release tool.
 
 Caddy forwards `/api`, `/api/*`, `/auth`, `/auth/*`, `/health`, and `/ready` to
 the API without stripping their prefixes. `/auth/callback` is the frontend
@@ -86,10 +71,7 @@ database readiness, and the canonical `www` redirect. The initial test before
 deployment fails because the domain has no configured TLS site.
 
 Inspect logs with `sudo docker compose logs --tail=100 api frontend db` from
-`/opt/pinvoyager`. To roll back an image, replace its `latest` tag in Compose
-with a previously published commit SHA and run `sudo docker compose up -d`.
-Remove its Watchtower label while pinning the image. Database migrations are
-not automatically reversed: verify schema compatibility before rollback.
+`/opt/pinvoyager`. To roll back, merge a PR restoring the previous compatible digest in shared. Database migrations remain in place.
 
 Back up PostgreSQL and the uploads volume together. The deployment does not
 configure scheduled backups. Never run `docker compose down -v` in production;
@@ -209,8 +191,7 @@ sudo docker compose pull api
 sudo docker compose up -d --no-deps --force-recreate --wait api
 ```
 
-Watchtower image updates alone do not load edits from the host's `.env` into an
-existing container configuration. Check `/ready` and `/api/client-capabilities`:
+Recreate the API after changing the host environment. Check `/ready` and `/api/client-capabilities`:
 the latter must include `apple` in `providers` and
 `"native_apple_authentication": true`. Confirm that web Apple sign-in still redirects
 with `client_id=com.pinvoyager`, then test a signed iPhone build using the same website
