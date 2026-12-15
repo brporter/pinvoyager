@@ -4,6 +4,7 @@
 //! type, nosniff, a controlled filename, and private revalidation so origin
 //! authorization applies after publication changes.
 
+use sqlx::Acquire as _;
 use std::path::Path as FsPath;
 use std::time::{Instant, SystemTime};
 
@@ -441,7 +442,8 @@ async fn ingest_part(
         retry_after: Some(10),
     })?
     .map_err(|_| AppError::ServiceUnavailable)?;
-    let mut tx = state.pool.begin().await?;
+    let mut connection = crate::telemetry::checkout(&state.pool).await?;
+    let mut tx = connection.begin().await?;
     // Lock the account before its voyage, matching administrator deletion, and
     // reject an upload whose account was suspended while its bytes arrived.
     crate::db::repo::users::require_active(&mut tx, owner_id).await?;
@@ -530,6 +532,7 @@ async fn ingest_part(
         .await?;
     }
     tx.commit().await?;
+    drop(connection);
     tracing::Span::current().record("photo.id", photo.id.to_string());
     tracing::Span::current().record("photo.bytes", byte_size);
 

@@ -185,6 +185,8 @@ pub struct TelemetryConfig {
     pub json: bool,
     /// Full OTLP/HTTP traces URL. None keeps logging without trace export.
     pub otlp_endpoint: Option<String>,
+    /// Optional OTLP/HTTP protobuf metrics URL ending in /v1/metrics.
+    pub metrics_otlp_endpoint: Option<String>,
     /// Resource name shown in the trace viewer.
     pub service_name: String,
 }
@@ -326,6 +328,7 @@ impl Default for TelemetryConfig {
             // Deployments set `PINVOYAGER__TELEMETRY__JSON=true`.
             json: false,
             otlp_endpoint: None,
+            metrics_otlp_endpoint: None,
             service_name: "pinvoyager-api".to_owned(),
         }
     }

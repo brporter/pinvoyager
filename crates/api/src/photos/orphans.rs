@@ -36,6 +36,17 @@ pub(super) async fn sweep(pool: &PgPool, root: &Path) -> AppResult<ScanStats> {
     let cutoff = SystemTime::now() - MINIMUM_AGE;
     let mut stats = ScanStats::default();
     let result = scan(pool, root, cutoff, &mut stats).await;
+    if let Some(metrics) = crate::telemetry::instruments() {
+        metrics.cleanup(&[
+            ("entries", stats.entries),
+            ("old_paths", stats.old_paths),
+            ("batches", stats.batches),
+            ("referenced", stats.referenced),
+            ("locked_rechecks", stats.locked),
+            ("removed", stats.removed),
+            ("errors", stats.errors + usize::from(result.is_err())),
+        ]);
+    }
     tracing::info!(
         entries = stats.entries,
         old_paths = stats.old_paths,

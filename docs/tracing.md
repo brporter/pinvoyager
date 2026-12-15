@@ -1,5 +1,12 @@
 # Tracing voyage creation and image processing
 
+`PINVOYAGER__TELEMETRY__METRICS_OTLP_ENDPOINT` can send bounded metrics to a
+private HTTP/protobuf receiver at `/v1/metrics`. The 60-second export includes
+coarse request counts and timing, pending conversion count and age, decode
+timing, upload connection waits, and orphan scan counters. It sends no
+request paths or identifiers and does not enable traces. Leave it unset on
+the VM until a receiver and audience are approved.
+
 For repeatable large-image timing measurements and saved-baseline checks, see the
 [on-demand photo performance regression](photo-performance.md). It measures the resize
 and encode spans in unoptimized and optimized builds.

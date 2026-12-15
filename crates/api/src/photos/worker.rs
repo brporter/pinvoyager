@@ -6,7 +6,7 @@
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sqlx::PgPool;
 use tokio::sync::{Semaphore, mpsc, watch};
@@ -305,6 +305,19 @@ async fn dispatch_owned(
 /// interrupted by an earlier process exit.
 #[tracing::instrument(name = "photo.recover", skip_all)]
 async fn recover(pool: PgPool, sender: mpsc::Sender<VariantJob>) {
+    if let Some(metrics) = crate::telemetry::instruments() {
+        match sqlx::query_as::<_, (i64, f64)>(
+            "SELECT count(*), COALESCE(EXTRACT(EPOCH FROM (now() - min(created_at)))::double precision, 0)
+             FROM photos WHERE variant_status = 'pending'",
+        )
+        .fetch_one(&pool).await {
+            Ok((count, age)) => {
+                metrics.pending.record(count as u64, &[]);
+                metrics.oldest_pending.record(age.max(0.0), &[]);
+            }
+            Err(_) => tracing::warn!("pending photo metrics unavailable"),
+        }
+    }
     let mut after = None;
     loop {
         let pending: Vec<Uuid> = match sqlx::query_scalar("SELECT id FROM photos WHERE variant_status='pending' AND ($1::uuid IS NULL OR id > $1) ORDER BY id LIMIT $2")
@@ -461,9 +474,15 @@ fn encode(
     let orientation = tracing::info_span!("photo.exif")
         .in_scope(|| exif::extract(&original).orientation.unwrap_or(1));
 
+    let start = Instant::now();
     let image = tracing::info_span!("photo.decode", photo.format = format.as_str())
-        .in_scope(|| decode::decode(&original, format))
-        .map_err(internal)?;
+        .in_scope(|| decode::decode(&original, format));
+    if let Some(metrics) = crate::telemetry::instruments() {
+        metrics
+            .decode_duration
+            .record(start.elapsed().as_secs_f64(), &[]);
+    }
+    let image = image.map_err(internal)?;
     // Baked into the pixels here, because the variant carries no tag for a
     // viewer to honor later. Skipping this is how every portrait photo in the
     // product ends up sideways.

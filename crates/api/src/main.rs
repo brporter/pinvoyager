@@ -40,8 +40,12 @@ async fn run(
     }
     let config = Config::load()?;
     let provider = telemetry::init(&config.telemetry)?;
+    let metrics = telemetry::init_metrics(&config.telemetry)?;
     let result = run_service(config).await;
-    telemetry::shutdown(provider).await;
+    tokio::join!(
+        telemetry::shutdown(provider),
+        telemetry::shutdown_metrics(metrics)
+    );
     result
 }
 

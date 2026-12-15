@@ -22,6 +22,10 @@ use tracing_subscriber::{
 
 use crate::config::TelemetryConfig;
 
+mod metrics;
+pub(crate) use metrics::{checkout, instruments};
+pub use metrics::{init_metrics, shutdown_metrics};
+
 #[derive(Debug, thiserror::Error)]
 #[error("could not initialize telemetry")]
 pub struct TelemetryError(#[source] pub Box<dyn std::error::Error + Send + Sync>);

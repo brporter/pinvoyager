@@ -38,6 +38,9 @@ const SLOW_LIVENESS: Duration = Duration::from_secs(1);
 #[derive(Clone, Copy)]
 struct LocalLiveness;
 
+#[derive(Clone, Copy)]
+struct RequestOperation(&'static str);
+
 /// Applies the middleware stack. Order matters: request id is outermost so
 /// that even a rejection from an inner layer carries one.
 ///
@@ -63,6 +66,11 @@ pub fn apply(router: Router, config: &ServerConfig) -> Router {
                             DefaultOnResponse::new()
                                 .level(Level::INFO)
                                 .on_response(response, latency, span);
+                        }
+                        if let Some(metrics) = crate::telemetry::instruments()
+                            && let Some(operation) = response.extensions().get::<RequestOperation>()
+                        {
+                            metrics.response(operation.0, response.status().as_u16(), latency);
                         }
                         span.record("http.response.status_code", response.status().as_u16());
                         if response.status().is_server_error() {
@@ -117,6 +125,7 @@ async fn timeout_request(
             .extensions()
             .get::<MatchedPath>()
             .is_some_and(|path| path.as_str() == "/api/voyages/{id}/photos");
+    let operation = request_operation(request.method(), upload);
     let request = if upload {
         request.map(|body| {
             Body::new(tower_http::timeout::TimeoutBody::new(
@@ -142,8 +151,20 @@ async fn timeout_request(
     };
     if local_liveness {
         response.extensions_mut().insert(LocalLiveness);
+    } else {
+        response.extensions_mut().insert(operation);
     }
     response
+}
+
+fn request_operation(method: &Method, upload: bool) -> RequestOperation {
+    RequestOperation(if upload {
+        "photo_upload"
+    } else if matches!(*method, Method::GET | Method::HEAD) {
+        "read"
+    } else {
+        "write"
+    })
 }
 
 fn is_local_liveness(request: &Request<Body>) -> bool {
