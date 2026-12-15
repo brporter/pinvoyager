@@ -12,6 +12,7 @@ services:
     restart: unless-stopped
     env_file: .env
     environment:
+      PINVOYAGER__TELEMETRY__METRICS_OTLP_ENDPOINT: http://shell-collector:4318/v1/metrics
       PINVOYAGER__DATABASE__URL: postgres://pinvoyager:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@db:5432/pinvoyager
       PINVOYAGER__AUTH__BASE_URL: https://pinvoyager.com
       PINVOYAGER__AUTH__SESSION__COOKIE_SECURE: "true"
@@ -40,6 +41,7 @@ services:
       com.centurylinklabs.watchtower.enable: "${PINVOYAGER_API_WATCHTOWER:-true}"
     networks:
       default: {}
+      ingest: {}
       web:
         aliases: [pinvoyager-api]
   frontend:
@@ -79,5 +81,8 @@ volumes:
   pgdata:
   uploads:
 networks:
+  ingest:
+    external: true
+    name: shell-pinvoyager
   web:
     external: true
