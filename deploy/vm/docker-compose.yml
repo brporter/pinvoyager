@@ -1,6 +1,13 @@
 name: pinvoyager
+x-log: &bounded
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "2"
+
 services:
   api:
+    logging: *bounded
     image: ${PINVOYAGER_API_IMAGE:-ghcr.io/brporter/pinvoyager-api:latest}
     restart: unless-stopped
     env_file: .env
@@ -34,6 +41,7 @@ services:
       web:
         aliases: [pinvoyager-api]
   frontend:
+    logging: *bounded
     image: ${PINVOYAGER_WEB_IMAGE:-ghcr.io/brporter/pinvoyager-web:latest}
     restart: unless-stopped
     healthcheck:
@@ -48,6 +56,7 @@ services:
       web:
         aliases: [pinvoyager-web]
   db:
+    logging: *bounded
     image: postgres:17
     restart: unless-stopped
     environment:
