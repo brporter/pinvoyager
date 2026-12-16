@@ -4,6 +4,8 @@ import PinVoyagerDomain
 import SwiftUI
 
 struct DiscoverView: View {
+  var loadOnAppear = !AppBootstrap.isUITesting
+
   @Environment(AppModel.self)
   private var model
 
@@ -67,7 +69,7 @@ struct DiscoverView: View {
       }
     }
     .task {
-      if model.discover.isEmpty && !AppBootstrap.isUITesting {
+      if model.discover.isEmpty && loadOnAppear {
         await model.loadDiscover(refresh: true)
       }
     }

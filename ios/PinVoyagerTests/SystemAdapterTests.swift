@@ -191,7 +191,7 @@ extension SystemAdapterTests {
   func testForegroundSyncNotificationPresentation() async {
     let delegate = AppDelegate()
     let options: UNNotificationPresentationOptions = await withCheckedContinuation { continuation in
-      PresentNotification(delegate) { continuation.resume(returning: $0) }
+      PresentNotification(delegate) { @Sendable options in continuation.resume(returning: options) }
     }
     XCTAssertEqual(options, [.banner, .list, .sound])
   }

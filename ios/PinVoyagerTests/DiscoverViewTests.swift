@@ -276,7 +276,7 @@ extension DiscoverViewTests {
       client: APIClient(origin: try testOrigin(), transport: transport, credentials: credentials),
       credentials: credentials
     )
-    let window = try hostFeature(DiscoverView(), app: app, router: SceneRouter())
+    let window = try hostFeature(DiscoverView(loadOnAppear: true), app: app, router: SceneRouter())
     defer { window.isHidden = true }
     try await awaitFeature { !app.discover.isEmpty }
     let requests = await transport.requests
@@ -337,7 +337,7 @@ extension DiscoverViewTests {
     app.network = .wifi(constrained: false)
     let buttons = FeatureButtons()
     let window = try hostFeature(
-      DiscoverView().buttonStyle(FeatureButtons.Style(buttons: buttons)),
+      DiscoverView(loadOnAppear: true).buttonStyle(FeatureButtons.Style(buttons: buttons)),
       app: app,
       router: SceneRouter()
     )
