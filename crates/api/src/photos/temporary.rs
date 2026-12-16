@@ -11,7 +11,7 @@ use std::{
 
 use crate::{blocking::run_blocking_infallible, error::AppResult};
 
-use super::budget::Reservation;
+use super::{budget::Reservation, storage::if_present};
 
 const STALE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -80,10 +80,8 @@ impl Drop for Lease {
 }
 
 fn remove_if_present(path: &Path) -> io::Result<()> {
-    match std::fs::remove_file(path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        result => result,
-    }
+    if_present(std::fs::remove_file(path))?;
+    Ok(())
 }
 
 /// Removes stale UUID-named regular files in `tmp`, skipping symlinks, recent
@@ -98,10 +96,8 @@ pub(crate) async fn sweep(root: &Path) -> AppResult<()> {
 }
 
 fn sweep_directory(directory: &Path, now: SystemTime) -> io::Result<()> {
-    let entries = match std::fs::read_dir(directory) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
+    let Some(entries) = if_present(std::fs::read_dir(directory))? else {
+        return Ok(());
     };
     for entry in entries {
         let entry = entry?;
@@ -116,10 +112,8 @@ fn sweep_directory(directory: &Path, now: SystemTime) -> io::Result<()> {
         {
             continue;
         }
-        let file = match OpenOptions::new().read(true).write(true).open(&path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
+        let Some(file) = if_present(OpenOptions::new().read(true).write(true).open(&path))? else {
+            continue;
         };
         match file.try_lock() {
             Ok(()) => {}

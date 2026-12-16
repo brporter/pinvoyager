@@ -346,9 +346,20 @@ func explicitConflictResolutionKeepsOriginalRequestAndUsesNewRevision() async th
 func recoveringDeletedDestinationUsesFreshPrivateIdentitiesAndRetainedSources() async throws {
   var state = workspaceWithPhotos(remote: true)
   state.photos[0].source = nil
+  let working = VoyageFields(title: "Uncommitted edit", description: nil)
+  state.workingCopies = [VoyageWorkingCopy(voyage: state.voyages[0], fields: working)]
   let store = try CoreDataWorkspaceStore(url: nil)
   try await store.insert(state)
-  let id = try await LocalRepository(store: store).recoverAsNewDraft(
+  let repository = LocalRepository(store: store)
+  await #expect(throws: WorkspaceError.missingVoyage) {
+    try await repository.recoverAsNewDraft(
+      accountId: state.account.id,
+      voyageId: UUID(),
+      sources: [],
+      expectedGeneration: 0
+    )
+  }
+  let id = try await repository.recoverAsNewDraft(
     accountId: state.account.id,
     voyageId: state.voyages[0].id,
     sources: state.photos.filter { $0.source != nil }.map {
@@ -358,6 +369,7 @@ func recoveringDeletedDestinationUsesFreshPrivateIdentitiesAndRetainedSources() 
   )
   let saved = try await store.read(accountId: state.account.id)
   let recovered = try #require(saved.voyages.first { $0.id == id })
+  #expect(saved.workingCopies.first { $0.voyageId == id }?.fields == working)
   #expect(recovered.serverId == nil)
   #expect(!recovered.confirmedPublished)
   #expect(saved.photos(for: id).count == 2)

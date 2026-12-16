@@ -443,3 +443,35 @@ func missingVoyageAndMissingProfileNamePreventChangesAndPublication() async thro
   #expect(current.publicationIntents.isEmpty)
   #expect(current.operations.isEmpty)
 }
+
+@Test
+func undoRestoresACanceledUploadAndIsSafeToRepeatAfterAnEdit() async throws {
+  var state = workspaceWithPhotos()
+  let account = state.account.id
+  let voyage = state.voyages[0]
+  let photo = state.photos[0]
+  let upload = OutboxOperation(
+    accountId: account,
+    generation: 0,
+    voyageId: voyage.id,
+    kind: .upload(photoId: photo.id, publicConsent: false)
+  )
+  state.operations = [upload]
+  let store = try CoreDataWorkspaceStore(url: nil)
+  try await store.insert(state)
+  let repository = LocalRepository(store: store)
+  try await repository.removePhoto(accountId: account, photoId: photo.id)
+  let removed = try await store.read(accountId: account)
+  #expect(removed.operations.first { $0.id == upload.id }?.state == .canceled)
+  try await repository.editVoyage(
+    accountId: account,
+    voyageId: voyage.id,
+    fields: VoyageFields(title: "Another edit", description: nil)
+  )
+  try await repository.undoPhotoRemoval(accountId: account, photoId: photo.id)
+  try await repository.undoPhotoRemoval(accountId: account, photoId: photo.id)
+  let restored = try await store.read(accountId: account)
+  #expect(restored.operations.first { $0.id == upload.id }?.state == .waiting)
+  #expect(restored.photos(for: voyage.id).count == 3)
+  #expect(restored.voyages[0].fields.title == "Another edit")
+}

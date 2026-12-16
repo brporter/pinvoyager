@@ -441,3 +441,21 @@ fn stored_hashes_reject_paths_short_values_and_non_lowercase_hex() {
         ABC_SHA256
     );
 }
+
+#[test]
+fn missing_files_are_optional_but_io_failures_are_preserved() {
+    use std::io::ErrorKind;
+    assert_eq!(if_present(Ok(5)).expect("present"), Some(5));
+    assert_eq!(
+        if_present::<()>(Err(ErrorKind::NotFound.into())).expect("removed"),
+        None
+    );
+    for kind in [ErrorKind::PermissionDenied, ErrorKind::NotADirectory] {
+        assert_eq!(
+            if_present::<()>(Err(kind.into()))
+                .expect_err("maintenance error")
+                .kind(),
+            kind
+        );
+    }
+}

@@ -157,7 +157,15 @@ func damagedDownloadsAndChangedSnapshotsNeverBecomeOfflineCopies() async throws 
 func fullOwnerVariantsDownloadOnlyAfterAnExplicitRequest() async throws {
   let directory = try temporaryDirectory()
   defer { try? FileManager.default.removeItem(at: directory) }
-  let state = workspaceWithPhotos(remote: true)
+  var state = workspaceWithPhotos(remote: true)
+  var applied = OutboxOperation(
+    accountId: state.account.id,
+    generation: 0,
+    voyageId: state.voyages[0].id,
+    kind: .order([])
+  )
+  applied.state = .applied
+  state.operations = [applied]
   let store = try CoreDataWorkspaceStore(url: nil)
   try await store.insert(state)
   let account = state.account.id
@@ -176,7 +184,7 @@ func fullOwnerVariantsDownloadOnlyAfterAnExplicitRequest() async throws {
     body: bytes
   )
   let metadata = HTTPResponse(status: 200, body: manifest)
-  let transport = StubHTTP([metadata, file, file, metadata, metadata, file, metadata])
+  let transport = StubHTTP([metadata, metadata, file, file, metadata, metadata, file, metadata])
   let credentials = TestCredentials()
   await credentials.save(SessionCredential(accountId: account, token: "token"))
   let service = OwnerDownloads(
@@ -184,6 +192,10 @@ func fullOwnerVariantsDownloadOnlyAfterAnExplicitRequest() async throws {
     store: store,
     vault: try FileVault(root: directory)
   )
+  await #expect(throws: FileVaultError.missingSource) {
+    try await service.downloadFull(accountId: account, photoId: state.photos[1].id)
+  }
+  #expect(await transport.requests.count == 1)
   try await service.download(accountId: account, voyageId: state.voyages[0].id)
   #expect(
     try await store.read(accountId: account).photos.first { $0.id == state.photos[0].id }?

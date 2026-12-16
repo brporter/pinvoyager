@@ -947,3 +947,55 @@ async fn failed_cancellation_keeps_consent_armed_until_the_same_request_is_commi
         "canceled"
     );
 }
+
+#[sqlx::test]
+async fn finalization_distinguishes_broken_queries_from_a_removed_destination(pool: PgPool) {
+    use pinvoyager_api::voyages::publication::finalize;
+
+    let client = Client::new(pool.clone()).await;
+    let voyage = id(&client.create().await);
+    // The test owns a fresh database. Simulate storage failures at each lookup.
+    for (interrupt, restore) in [
+        (
+            "ALTER TABLE users RENAME suspended TO unavailable",
+            "ALTER TABLE users RENAME unavailable TO suspended",
+        ),
+        (
+            "ALTER TABLE voyages RENAME title TO unavailable",
+            "ALTER TABLE voyages RENAME unavailable TO title",
+        ),
+    ] {
+        sqlx::query(interrupt)
+            .execute(&pool)
+            .await
+            .expect("interrupt lookup");
+        assert!(finalize(&pool, voyage).await.is_err());
+        sqlx::query(restore)
+            .execute(&pool)
+            .await
+            .expect("restore lookup");
+    }
+    let mut removal = pool.begin().await.expect("concurrent deletion");
+    sqlx::query("DELETE FROM voyages WHERE id=$1")
+        .bind(voyage)
+        .execute(&mut *removal)
+        .await
+        .expect("delete voyage");
+    // The owner lookup still sees the old row until COMMIT. Wait for the
+    // finalizer to request a row lock, then release it by committing deletion.
+    let finalizer = tokio::spawn(async move { finalize(&pool, voyage).await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let blocked: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT FROM pg_locks WHERE NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))"
+            ).fetch_one(&mut *removal).await.expect("waiter lookup");
+            if blocked { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }).await.expect("finalizer waiting for delete");
+    removal.commit().await.expect("commit deletion");
+    finalizer
+        .await
+        .expect("finalizer exited")
+        .expect("missing destination is harmless");
+}

@@ -34,6 +34,14 @@ impl Drop for Reservation {
     }
 }
 
+fn available_bytes(filesystem: &rustix::fs::StatVfs) -> AppResult<u64> {
+    // Filesystems reporting no fixed inode limit still have a byte budget.
+    if filesystem.f_files != 0 && filesystem.f_favail == 0 {
+        return Err(AppError::InsufficientStorage);
+    }
+    Ok(filesystem.f_bavail.saturating_mul(filesystem.f_frsize))
+}
+
 impl StorageBudget {
     pub(crate) async fn reserve(
         &self,
@@ -57,10 +65,7 @@ impl StorageBudget {
         let filesystem = run_blocking_infallible(move || rustix::fs::statvfs(path))
             .await?
             .map_err(AppError::internal)?;
-        if filesystem.f_files != 0 && filesystem.f_favail == 0 {
-            return Err(AppError::InsufficientStorage);
-        }
-        let available = filesystem.f_bavail.saturating_mul(filesystem.f_frsize);
+        let available = available_bytes(&filesystem)?;
         self.reserve_bytes(available, floor, max_upload, pending as u64, active)
             .map(Some)
     }
@@ -94,6 +99,30 @@ impl StorageBudget {
 mod tests {
     use super::*;
     use crate::photos::decode::testutil::ScratchDir;
+
+    #[test]
+    fn inode_exhaustion_blocks_admission_even_with_available_bytes() {
+        let mut filesystem = rustix::fs::statvfs(".").expect("filesystem");
+        filesystem.f_bavail = 64;
+        filesystem.f_frsize = 4096;
+        filesystem.f_files = 1024;
+        filesystem.f_favail = 0;
+        assert!(matches!(
+            available_bytes(&filesystem),
+            Err(AppError::InsufficientStorage)
+        ));
+        filesystem.f_files = 0;
+        assert_eq!(
+            available_bytes(&filesystem).expect("no inode limit"),
+            64 * 4096
+        );
+        filesystem.f_files = 1024;
+        filesystem.f_favail = 1;
+        assert_eq!(
+            available_bytes(&filesystem).expect("inode available"),
+            64 * 4096
+        );
+    }
 
     #[test]
     fn durable_and_in_flight_work_both_count_against_the_floor() {
