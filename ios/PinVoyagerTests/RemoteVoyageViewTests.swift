@@ -35,11 +35,15 @@ final class RemoteVoyageViewTests: XCTestCase {
       replies: [data, data, response(503, "{}"), data]
     )
     let content = RemoteVoyagePresentation()
-    await content.load(id: voyage.id, model: app)
+    let refresh = content.refreshAction(id: voyage.id, model: app)
+    let offlineAccess = app.publicAccess
+    await refresh()
     XCTAssertNil(content.voyage)
     app.network = .wifi(constrained: false)
-    await content.load(id: voyage.id, model: app)
+    await refresh()
     XCTAssertEqual(content.voyage?.id, voyage.id)
+    XCTAssertEqual(content.navigationTitle(for: app.publicAccess), voyage.title)
+    XCTAssertEqual(content.navigationTitle(for: offlineAccess), "Voyage")
     XCTAssertEqual(content.mode, "Map")
     let placed = voyage.photos.filter { $0.placed }.map(\.id)
     let id = try XCTUnwrap(placed.first)
@@ -70,7 +74,8 @@ final class RemoteVoyageViewTests: XCTestCase {
     XCTAssertNil(content.reportingPhoto)
     content.invalidate()
     XCTAssertNil(content.gallery)
-    await content.load(id: voyage.id, model: app)
+    XCTAssertEqual(content.navigationTitle(for: app.publicAccess), "Voyage")
+    await refresh()
     XCTAssertNil(content.voyage)
     XCTAssertNotNil(content.error)
     await content.load(id: voyage.id, model: app)
@@ -337,16 +342,27 @@ extension RemoteVoyageViewTests {
     try await awaitFeature { root.presentedViewController == nil }
   }
 
-  func testFailedPhotoVariantsDoNotRequestUnavailableThumbnails() async throws {
+  private func voyageReply(photoStatus: String?) throws -> HTTPResponse {
     let bytes = try reply().body
     var body = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
     var photo = try XCTUnwrap((body["photos"] as? [[String: Any]])?.first)
-    photo["variant_status"] = "failed"
-    body["photos"] = [photo]
-    body["photo_count"] = 1
+    let photos: [[String: Any]]
+    if let photoStatus {
+      photo["variant_status"] = photoStatus
+      photos = [photo]
+    } else {
+      photos = []
+    }
+    body["photos"] = photos
+    body["photo_count"] = photos.count
+    body["unplaced_count"] = photos.count
     body["placed_count"] = 0
     body["place_count"] = 0
-    let data = HTTPResponse(status: 200, body: try JSONSerialization.data(withJSONObject: body))
+    return HTTPResponse(status: 200, body: try JSONSerialization.data(withJSONObject: body))
+  }
+
+  func testFailedPhotoVariantsDoNotRequestUnavailableThumbnails() async throws {
+    let data = try voyageReply(photoStatus: "failed")
     let voyage = try APIJSON.decoder().decode(RemoteVoyage.self, from: data.body)
     let transport = StubHTTP([data])
     let app = try guestApp(transport)
@@ -554,5 +570,147 @@ extension RemoteVoyageViewTests {
     try await awaitFeature { router.showingSignIn }
     XCTAssertTrue(app.publicAccess.blocked.isEmpty)
     XCTAssertNil(app.workspace)
+  }
+}
+
+extension RemoteVoyageViewTests {
+  func testForegroundPollingReplacesPendingPhotoWithFinalFailure() async throws {
+    let pending = try voyageReply(photoStatus: "pending")
+    let failed = try voyageReply(photoStatus: "failed")
+    let voyage = try APIJSON.decoder().decode(RemoteVoyage.self, from: pending.body)
+    let transport = StubHTTP([pending, failed])
+    let app = try guestApp(transport)
+    let content = RemoteVoyagePresentation()
+    let window = try hostFeature(
+      RemoteVoyageView(id: voyage.id, presentation: content)
+        .environment(\.scenePhase, .active)
+        .environment(\.dynamicTypeSize, .accessibility1),
+      app: app,
+      router: SceneRouter()
+    )
+    defer { window.isHidden = true }
+    try await awaitFeature { content.voyage?.photos.first?.variantStatus == .pending }
+    let first = try XCTUnwrap(content.voyage?.photos.first)
+    try await awaitFeature { content.voyage?.photos.first?.variantStatus == .failed }
+    XCTAssertEqual(content.voyage?.photos.first?.id, first.id)
+    let requests = await transport.requests
+    XCTAssertEqual(requests.count, 2)
+    XCTAssertTrue(
+      requests.allSatisfy {
+        $0.url?.lastPathComponent.lowercased() == voyage.id.uuidString.lowercased()
+      }
+    )
+    XCTAssertNil(content.error)
+  }
+
+  func testRefreshUsesCurrentAccessAndHidesTheTitleAfterADenial() async throws {
+    let empty = try voyageReply(photoStatus: nil)
+    let voyage = try APIJSON.decoder().decode(RemoteVoyage.self, from: empty.body)
+    let transport = StubHTTP([empty, response(403, "{}")])
+    let app = try guestApp(transport)
+    let content = RemoteVoyagePresentation()
+    let refresh = content.refreshAction(id: voyage.id, model: app)
+    let window = try hostFeature(
+      RemoteVoyageView(id: voyage.id, presentation: content).environment(\.scenePhase, .active),
+      app: app,
+      router: SceneRouter()
+    )
+    defer { window.isHidden = true }
+    try await awaitFeature { content.voyage != nil }
+    XCTAssertEqual(content.navigationTitle(for: app.publicAccess), voyage.title)
+    XCTAssertEqual(content.voyage?.photos.count, 0)
+    window.layoutIfNeeded()
+    await refresh()
+    XCTAssertNotNil(content.error)
+    XCTAssertNil(content.voyage)
+    XCTAssertEqual(content.navigationTitle(for: app.publicAccess), "Voyage")
+    window.rootViewController = nil
+    app.network = .offline
+    await refresh()
+    let requests = await transport.requests
+    XCTAssertEqual(requests.count, 2)
+  }
+
+  func testOwnProfileNavigatesToMyVoyagesWithoutOpeningAReport() async throws {
+    let owner = UserProfile(id: UUID(), displayName: "fixture-owner")
+    let state = Workspace(account: LocalAccount(profile: owner))
+    let page = response(200, "{\"user\":{\"id\":\"\(owner.id)\"},\"voyages\":[]}")
+    let app = try await makeSettingsApp(state, replies: [page])
+    app.network = .wifi(constrained: false)
+    let buttons = FeatureButtons()
+    let router = SceneRouter()
+    router.selectedTab = .account
+    let navigation = ProfileNavigation()
+    let view = ProfileView(identifier: owner.id.uuidString, navigation: navigation)
+      .buttonStyle(FeatureButtons.Style(buttons: buttons))
+    let window = try hostFeature(view, app: app, router: router)
+    defer { window.isHidden = true }
+    try await buttons.pressLast()
+    XCTAssertEqual(router.selectedTab, .voyages)
+    XCTAssertFalse(navigation.reporting)
+    XCTAssertNil(window.rootViewController?.presentedViewController)
+    XCTAssertTrue(app.workspace?.operations.isEmpty == true)
+  }
+
+  func testGuestProfileReportPresentsBeforeSignInAndDoesNotSubmit() async throws {
+    let user = UUID()
+    let page = response(200, "{\"user\":{\"id\":\"\(user)\"},\"voyages\":[]}")
+    let transport = StubHTTP([page])
+    let app = try guestApp(transport)
+    let router = SceneRouter()
+    let identifier = user.uuidString
+    let profile = ProfilePresentation(identifier: identifier, client: app.client)
+    let navigation = ProfileNavigation()
+    let window = try hostFeature(
+      ProfileView(identifier: identifier, presentation: profile, navigation: navigation),
+      app: app,
+      router: router
+    )
+    defer { window.isHidden = true }
+    let root = try XCTUnwrap(window.rootViewController)
+    try await awaitFeature { profile.profile?.user.id == user }
+    navigation.reportTraveler()
+    try await awaitFeature { root.presentedViewController?.isBeingPresented == false }
+    XCTAssertFalse(router.showingSignIn)
+    router.signInAfterDismiss = true
+    navigation.reporting = false
+    try await awaitFeature { root.presentedViewController == nil && router.showingSignIn }
+    XCTAssertFalse(router.signInAfterDismiss)
+    let requests = await transport.requests
+    XCTAssertEqual(requests.compactMap(\.httpMethod), ["GET"])
+  }
+}
+
+extension RemoteVoyageViewTests {
+  func testProfileRefreshAfterReconnectingStartsAtTheNewestPage() async throws {
+    let user = UUID()
+    let first = response(
+      200,
+      "{\"user\":{\"id\":\"\(user)\",\"display_name\":\"before\"},\"voyages\":[],\"next_before\":\"older\"}"
+    )
+    let latest = response(
+      200,
+      "{\"user\":{\"id\":\"\(user)\",\"display_name\":\"after\"},\"voyages\":[]}"
+    )
+    let transport = StubHTTP([first, latest])
+    let app = try guestApp(transport)
+    let profile = ProfilePresentation(identifier: user.uuidString, client: app.client)
+    let window = try hostFeature(
+      ProfileView(identifier: user.uuidString, presentation: profile),
+      app: app,
+      router: SceneRouter()
+    )
+    defer { window.isHidden = true }
+    try await awaitFeature { profile.cursor == "older" }
+    app.network = .offline
+    try await awaitFeature { profile.error != nil && profile.profile == nil }
+    app.network = .wifi(constrained: false)
+    try await awaitFeature { profile.profile?.user.displayName == "after" }
+    XCTAssertNil(profile.cursor)
+    XCTAssertNil(profile.error)
+    XCTAssertEqual(profile.loadedAccess, app.publicAccess)
+    let requests = await transport.requests
+    XCTAssertEqual(requests.count, 2)
+    XCTAssertTrue(requests.allSatisfy { $0.url?.query == nil })
   }
 }

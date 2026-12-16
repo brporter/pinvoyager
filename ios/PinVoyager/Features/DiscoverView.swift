@@ -3,6 +3,20 @@ import PinVoyagerData
 import PinVoyagerDomain
 import SwiftUI
 
+extension AppModel {
+  func refreshDiscover() async { await loadDiscover(refresh: true) }
+}
+
+extension SceneRouter {
+  func createVoyage(in model: AppModel) -> () -> Void {
+    { self.requestCreation(hasWorkspace: model.workspace != nil) }
+  }
+
+  func viewTraveler(_ owner: UUID) -> () -> Void {
+    { self.discoverPath.append(.profile(owner.uuidString)) }
+  }
+}
+
 struct DiscoverView: View {
   var loadOnAppear = !AppBootstrap.isUITesting
 
@@ -39,7 +53,7 @@ struct DiscoverView: View {
           }
           ForEach(model.discover) { voyage in VoyageCard(voyage: voyage) }
           if let error = model.discoverError {
-            ErrorNotice(message: error) { Task { await model.loadDiscover(refresh: true) } }
+            ErrorNotice(message: error) { Task { await model.refreshDiscover() } }
           }
           if model.loadingDiscover { ProgressView("Loading voyages") }
           if model.discoverCursor != nil {
@@ -47,7 +61,7 @@ struct DiscoverView: View {
               model.loadingDiscover || model.offline
             )
           }
-        }.listStyle(.plain).refreshable { await model.loadDiscover(refresh: true) }
+        }.listStyle(.plain).refreshable(action: model.refreshDiscover)
           .opacity(mode == "Recent" ? 1 : 0)
           .allowsHitTesting(mode == "Recent")
           .accessibilityHidden(mode != "Recent")
@@ -64,13 +78,11 @@ struct DiscoverView: View {
     }
     .navigationTitle("Discover")
     .toolbar {
-      Button("Create a voyage", systemImage: "plus") {
-        router.requestCreation(hasWorkspace: model.workspace != nil)
-      }
+      Button("Create a voyage", systemImage: "plus", action: router.createVoyage(in: model))
     }
     .task {
       if model.discover.isEmpty && loadOnAppear {
-        await model.loadDiscover(refresh: true)
+        await model.refreshDiscover()
       }
     }
   }
@@ -98,9 +110,7 @@ struct VoyageCard: View {
           }
         }
       }.buttonStyle(.plain)
-      Button {
-        router.discoverPath.append(.profile(voyage.ownerId.uuidString))
-      } label: {
+      Button(action: router.viewTraveler(voyage.ownerId)) {
         Label("View traveler", systemImage: "person.crop.circle")
       }.buttonStyle(.borderless).font(.subheadline).frame(minHeight: 44)
     }.padding(.vertical, 8)

@@ -279,6 +279,14 @@ extension DiscoverViewTests {
     let window = try hostFeature(DiscoverView(loadOnAppear: true), app: app, router: SceneRouter())
     defer { window.isHidden = true }
     try await awaitFeature { !app.discover.isEmpty }
+    let owner = try XCTUnwrap(app.discover.first?.ownerId)
+    let router = SceneRouter()
+    router.createVoyage(in: app)()
+    XCTAssertTrue(router.showingSignIn)
+    XCTAssertEqual(router.pendingRoute, .createVoyage)
+    router.cancelAuthentication()
+    router.viewTraveler(owner)()
+    XCTAssertEqual(router.discoverPath, [.profile(owner.uuidString)])
     let requests = await transport.requests
     XCTAssertFalse(requests.contains { $0.url?.path == "/api/map" })
     func segmented(in root: UIView) -> UISegmentedControl? {

@@ -79,6 +79,37 @@ final class CameraLocation: NSObject, CameraLocationProviding, CLLocationManager
   func stop() { manager.stopUpdatingLocation() }
 }
 
+protocol CameraInput {
+  associatedtype Device
+  init(device: Device) throws
+}
+
+protocol CameraHardware: SendableMetatype {
+  associatedtype CaptureInput: CameraInput
+
+  static func requestAccess(for mediaType: AVMediaType) async -> Bool
+  static func `default`(
+    _ type: AVCaptureDevice.DeviceType,
+    for mediaType: AVMediaType?,
+    position: AVCaptureDevice.Position
+  ) -> CaptureInput.Device?
+}
+
+extension AVCaptureDeviceInput: CameraInput {}
+
+extension AVCaptureDevice: CameraHardware {
+  typealias CaptureInput = AVCaptureDeviceInput
+}
+
+extension CameraHardware {
+  static func input(at position: AVCaptureDevice.Position) throws -> CaptureInput? {
+    guard let device = Self.default(.builtInWideAngleCamera, for: .video, position: position) else {
+      return nil
+    }
+    return try CaptureInput(device: device)
+  }
+}
+
 protocol CameraPhotoOutput: AnyObject {
   var supportedFlashModes: [AVCaptureDevice.FlashMode] { get }
   func capturePhoto(
@@ -102,16 +133,11 @@ actor CaptureEngine: PhotoCapturing {
     box: CaptureSessionBox = CaptureSessionBox(),
     shutter: @escaping Shutter = CaptureEngine.takePhoto,
     makeInput: @escaping @Sendable (AVCaptureDevice.Position) throws -> AVCaptureInput? =
-      CaptureEngine.cameraInput
+      AVCaptureDevice.input(at:)
   ) {
     self.box = box
     self.shutter = shutter
     self.makeInput = makeInput
-  }
-
-  static func cameraInput(position: AVCaptureDevice.Position) throws -> AVCaptureInput? {
-    let camera = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: position)
-    return try camera.map(AVCaptureDeviceInput.init(device:))
   }
 
   func configure() throws {
@@ -203,12 +229,22 @@ final class CameraController {
   var locationIncluded = false
   var flash = false
 
+  convenience init(
+    engine: any PhotoCapturing = CaptureEngine(),
+    location: (any CameraLocationProviding)? = nil,
+    hardware: any CameraHardware.Type = AVCaptureDevice.self
+  ) {
+    self.init(
+      engine: engine,
+      location: location,
+      permission: { await hardware.requestAccess(for: $0) }
+    )
+  }
+
   init(
     engine: any PhotoCapturing = CaptureEngine(),
     location: (any CameraLocationProviding)? = nil,
-    permission: @escaping @Sendable (AVMediaType) async -> Bool = AVCaptureDevice.requestAccess(
-      for:
-    )
+    permission: @escaping @Sendable (AVMediaType) async -> Bool
   ) {
     self.engine = engine
     self.location = location ?? CameraLocation()

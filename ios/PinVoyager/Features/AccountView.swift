@@ -3,6 +3,30 @@ import PinVoyagerData
 import PinVoyagerDomain
 import SwiftUI
 
+struct AppVersion {
+  let shortVersion: String
+  let buildNumber: String
+
+  init(info: [String: Any]? = Bundle.main.infoDictionary) {
+    shortVersion = info?["CFBundleShortVersionString"] as? String ?? "0.1"
+    buildNumber = info?["CFBundleVersion"] as? String ?? "1"
+  }
+}
+
+@MainActor
+enum SettingsAction {
+  static func run(_ operation: @escaping @MainActor () async -> Void) -> () -> Void {
+    { Task { await operation() } }
+  }
+
+  static func run(
+    _ operation: @escaping @MainActor (AppModel) async -> Void,
+    model: AppModel
+  ) -> () -> Void {
+    run { await operation(model) }
+  }
+}
+
 struct AccountView: View {
   @Environment(AppModel.self)
   private var model
@@ -30,7 +54,7 @@ struct AccountView: View {
               action: departure.action(.keepDrafts, model: model)
             )
             .disabled(departure.signingOut)
-            Button("Keep account open") { departure.publishedBeforeSignOut = [] }.disabled(
+            Button("Keep account open", action: departure.keepOpen).disabled(
               departure.signingOut
             )
           }
@@ -69,7 +93,7 @@ struct AccountView: View {
           } description: {
             Text("Save voyages, manage your photographs and choose when to publish.")
           } actions: {
-            Button("Sign in") { router.showingSignIn = true }.buttonStyle(.borderedProminent)
+            Button("Sign in", action: router.requestSignIn).buttonStyle(.borderedProminent)
           }
         }
       }
@@ -83,9 +107,8 @@ struct AccountView: View {
         NavigationLink("Privacy, terms and help", value: SceneDestination.help)
       }
       Section {
-        Text(
-          "PinVoyager \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"))"
-        ).font(.footnote)
+        let version = AppVersion()
+        Text("PinVoyager \(version.shortVersion) (\(version.buildNumber))").font(.footnote)
       }
     }
     .navigationTitle("Account")
@@ -122,13 +145,13 @@ struct AccountView: View {
           action: departure.action(.deleteDrafts, model: model)
         )
       }
-      Button("Cancel", role: .cancel) {}
+      Button("Cancel", role: .cancel, action: departure.cancelConfirmation)
     } message: {
       Text(
         "Kept drafts remain locked until this account signs in again. A server-accepted publication may still finish. Offline sign-out cannot revoke the server session until you reconnect."
       )
     }
-    .onChange(of: model.activeAccountId) { _, _ in departure.publishedBeforeSignOut = [] }
+    .onChange(of: model.activeAccountId, departure.keepOpen)
   }
 }
 
@@ -142,6 +165,9 @@ final class SignOutPresentation {
   var confirming = false
   private(set) var signingOut = false
   var publishedBeforeSignOut: Set<UUID> = []
+
+  func keepOpen() { publishedBeforeSignOut = [] }
+  func cancelConfirmation() { confirming = false }
 
   func armedPublicationIds(in state: Workspace?) -> Set<UUID> {
     guard let state else { return [] }
@@ -174,6 +200,17 @@ final class SignOutPresentation {
   }
 }
 
+extension SceneRouter {
+  func requestSignIn() { showingSignIn = true }
+
+  func cancelSignIn(linking: Bool, dismiss: @escaping @MainActor () -> Void) -> () -> Void {
+    {
+      if !linking { self.cancelAuthentication() }
+      dismiss()
+    }
+  }
+}
+
 struct SignInView: View {
   @Environment(AppModel.self)
   private var model
@@ -195,6 +232,11 @@ struct SignInView: View {
 
   @State
   private var presentation: AuthenticationPresentation?
+
+  init(linking: Bool = false, presentation: AuthenticationPresentation? = nil) {
+    self.linking = linking
+    _presentation = State(initialValue: presentation)
+  }
 
   var body: some View {
     NavigationStack {
@@ -226,7 +268,7 @@ struct SignInView: View {
                   model: model,
                   window: window,
                   presentation: $presentation,
-                  completed: { dismiss() }
+                  completed: dismiss.callAsFunction
                 )
               ).disabled(
                 busy || model.offline || !model.nativeAuthenticationAvailable
@@ -236,19 +278,20 @@ struct SignInView: View {
           }
           if busy { ProgressView("Finishing sign-in") }
           if let error { ErrorNotice(message: error) }
-          Button("Refresh sign-in options") { Task { await model.checkCapabilities() } }.disabled(
-            busy || model.offline
-          )
+          Button("Refresh sign-in options", action: SettingsAction.run(model.checkCapabilities))
+            .disabled(
+              busy || model.offline
+            )
         }
         Section {
           Link("Terms", destination: model.webOrigin.url(path: ["terms"]))
           Link("Privacy", destination: model.webOrigin.url(path: ["privacy"]))
         }
       }.navigationTitle(linking ? "Sign-in methods" : "Sign in").toolbar {
-        Button("Cancel") {
-          if !linking { router.cancelAuthentication() }
-          dismiss()
-        }.disabled(busy)
+        Button(
+          "Cancel",
+          action: router.cancelSignIn(linking: linking, dismiss: dismiss.callAsFunction)
+        ).disabled(busy)
       }
     }.task { await model.checkCapabilities() }.interactiveDismissDisabled(busy)
   }
@@ -269,8 +312,8 @@ struct AccountAuthentication {
       presentation
       ?? AuthenticationPresentation(
         authentication: model.authentication,
-        browser: BrowserAuthentication(anchor: { window.anchor() }),
-        apple: SystemAppleAuthorization(anchor: { window.anchor() })
+        browser: BrowserAuthentication(anchor: window.anchor),
+        apple: SystemAppleAuthorization(anchor: window.anchor)
       )
   }
 
@@ -350,7 +393,12 @@ struct DisplayNameView: View {
   private var value = ""
 
   @State
-  private var editor = DisplayNameEditor()
+  private var editor: DisplayNameEditor
+
+  init(initialSetup: Bool = false, editor: DisplayNameEditor = DisplayNameEditor()) {
+    self.initialSetup = initialSetup
+    _editor = State(initialValue: editor)
+  }
 
   var body: some View {
     Form {
@@ -372,7 +420,7 @@ struct DisplayNameView: View {
         }.disabled(model.offline || editor.saving)
       }
     }.navigationTitle(initialSetup ? "Choose your display name" : "Display name")
-      .toolbar { if initialSetup { Button("Continue browsing") { dismiss() } } }
+      .toolbar { if initialSetup { Button("Continue browsing", action: dismiss.callAsFunction) } }
       .onAppear {
         value = model.workspace?.account.profile.displayName ?? ""
       }
@@ -468,9 +516,6 @@ struct DeleteAccountView: View {
 
   private var busy: Bool { deletion.performing || presentation?.busy == true }
 
-  @State
-  private var confirming = false
-
   private var prepared: PendingAccountDeletion? { deletion.record }
 
   var body: some View {
@@ -490,16 +535,24 @@ struct DeleteAccountView: View {
           NavigationLink("Check pending deletion", value: SceneDestination.deletionRecovery)
         } else if let prepared, prepared.status == .preparing, prepared.expiresAt > Date() {
           Text(prepared.status.message)
-          Button("Retry preparation") { Task { await deletion.retry(model: model) } }.disabled(
-            busy || model.offline
-          )
-          Button("Check preparation status") { Task { await deletion.refresh(model: model) } }
+          Button("Retry preparation", action: SettingsAction.run(deletion.retry, model: model))
             .disabled(
               busy || model.offline
             )
+          Button(
+            "Check preparation status",
+            action: SettingsAction.run(deletion.refresh, model: model)
+          )
+          .disabled(
+            busy || model.offline
+          )
         } else if let prepared, prepared.expiresAt > Date(), prepared.status == .prepared {
           Text("Your account is ready for deletion. It has not been deleted yet.")
-          Button("Confirm account deletion", role: .destructive) { confirming = true }.disabled(
+          Button(
+            "Confirm account deletion",
+            role: .destructive,
+            action: deletion.requestConfirmation
+          ).disabled(
             busy || model.offline
           )
         } else {
@@ -532,12 +585,14 @@ struct DeleteAccountView: View {
     }.navigationTitle("Delete account")
       .confirmationDialog(
         "Permanently delete this account?",
-        isPresented: $confirming,
+        isPresented: $deletion.confirming,
         titleVisibility: .visible
       ) {
-        Button("Delete my account", role: .destructive) {
-          Task { await deletion.confirm(model: model) }
-        }
+        Button(
+          "Delete my account",
+          role: .destructive,
+          action: SettingsAction.run(deletion.confirm, model: model)
+        )
       } message: {
         Text("Your public voyages will be removed and all sessions revoked. This cannot be undone.")
       }
@@ -618,6 +673,9 @@ final class DeletionPreparation {
   static func providers(_ linked: [String]) -> [String] {
     linked.contains("apple") ? ["apple"] : linked
   }
+
+  var confirming = false
+  func requestConfirmation() { confirming = true }
 
   func confirm(model: AppModel) async {
     guard !performing else { return }

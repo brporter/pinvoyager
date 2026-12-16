@@ -389,3 +389,76 @@ extension SyncViewTests {
     XCTAssertTrue(try XCTUnwrap(app.workspace).photos.allSatisfy { $0.cellularException != true })
   }
 }
+
+extension SyncViewTests {
+  func testUploadActionsDistinguishCurrentVoyageFromGlobalPause() async throws {
+    let state = workspaceWithPhotos()
+    let app = try await makeSettingsApp(state)
+    let voyage = state.voyages[0]
+    let toggleVoyage = app.uploadToggle(for: voyage, in: state)
+    let toggleGlobal = app.uploadToggle(in: state)
+    toggleVoyage()
+    try await awaitFeature { app.workspace?.voyages.first?.uploadsPaused == true }
+    XCTAssertEqual(app.workspace?.policy.areUploadsPaused, false)
+    toggleGlobal()
+    try await awaitFeature { app.workspace?.policy.areUploadsPaused == true }
+    var current = try XCTUnwrap(app.workspace)
+    XCTAssertEqual(current.voyages.first?.uploadsPaused, true)
+    app.uploadToggle(for: current.voyages[0], in: current)()
+    try await awaitFeature { app.workspace?.voyages.first?.uploadsPaused != true }
+    current = try XCTUnwrap(app.workspace)
+    XCTAssertTrue(current.policy.areUploadsPaused)
+    app.uploadToggle(in: current)()
+    try await awaitFeature { app.workspace?.policy.areUploadsPaused == false }
+    let persisted = try await app.store.read(accountId: state.account.id)
+    XCTAssertFalse(persisted.policy.areUploadsPaused)
+    XCTAssertNotEqual(persisted.voyages.first?.uploadsPaused, true)
+    XCTAssertNil(app.error)
+  }
+
+  func testUnsupportedSyncAndGuestHelpDoNotEnqueueChanges() async throws {
+    let state = unlockedWorkspace()
+    let app = try await makeSettingsApp(state)
+    app.network = .wifi(constrained: false)
+    let router = SceneRouter()
+    let window = try hostFeature(SyncView(), app: app, router: router)
+    defer { window.isHidden = true }
+    XCTAssertFalse(app.nativeSupported)
+    XCTAssertFalse(app.syncing)
+    app.activeAccountId = nil
+    app.workspace = nil
+    for view in [AnyView(SyncView()), AnyView(HelpView())] {
+      let guest = try hostFeature(view, app: app, router: router)
+      defer { guest.isHidden = true }
+      XCTAssertFalse(router.showingSignIn)
+      XCTAssertFalse(app.publicationNotifications.wrappedValue)
+    }
+    let saved = try await app.store.read(accountId: state.account.id)
+    XCTAssertTrue(saved.operations.isEmpty)
+  }
+
+  #if DEBUG
+    func testDiagnosticsRequireBothTestingModeAndPermissionFlag() async throws {
+      let flags = ["--notification-permission-diagnostics"]
+      let production = PublicationNotificationSettings(isUITesting: false, arguments: flags)
+      let ordinary = PublicationNotificationSettings(isUITesting: true, arguments: [])
+      let diagnostic = PublicationNotificationSettings(isUITesting: true, arguments: flags)
+      XCTAssertFalse(production.showDiagnostics)
+      XCTAssertFalse(ordinary.showDiagnostics)
+      XCTAssertTrue(diagnostic.showDiagnostics)
+      let app = try await makeSettingsApp(unlockedWorkspace())
+      let router = SceneRouter()
+      let window = try hostFeature(Form { diagnostic }, app: app, router: router)
+      defer { window.isHidden = true }
+      let current = NotificationPermissionDiagnostics(status: .denied)
+      let readout = try hostFeature(current, app: app, router: router)
+      defer { readout.isHidden = true }
+      XCTAssertEqual(
+        NotificationPermissionDiagnostics.label(.denied),
+        "Notification authorization: 1"
+      )
+      XCTAssertFalse(app.publicationNotifications.wrappedValue)
+      XCTAssertNil(app.error)
+    }
+  #endif
+}

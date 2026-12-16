@@ -232,3 +232,26 @@ extension VoyageRenderingTests {
     XCTAssertTrue(app.workspace?.operations.isEmpty == true)
   }
 }
+
+extension VoyageRenderingTests {
+  func testLockedAccountKeepsTheRemovalErrorVisibleAndPreservesPhotos() async throws {
+    let state = workspaceWithPhotos(remote: true)
+    let app = try await makeSettingsApp(state)
+    let voyage = state.voyages[0]
+    let management = PhotoManagement()
+    management.reconcile(state.photos.map(\.id))
+    management.arrangement.toggleSelection(state.photos[0].id)
+    try await app.repository.lock(accountId: voyage.ownerId)
+    await management.removeSelected(voyage, model: app)
+    XCTAssertNotNil(management.error)
+    render(ManagePhotosView(voyage: voyage, management: management), app: app)
+    XCTAssertTrue(management.removed.isEmpty)
+    let original = state.photos[0]
+    XCTAssertNil(original.coordinate)
+    render(OwnerPhotoInformation(photo: original), app: app)
+    let actions = VoyageOwnerActions()
+    XCTAssertTrue(actions.canRefresh(phase: .active, testing: false))
+    XCTAssertFalse(actions.canRefresh(phase: .background, testing: false))
+    XCTAssertFalse(actions.canRefresh(phase: .active, testing: true))
+  }
+}

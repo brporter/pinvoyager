@@ -38,7 +38,7 @@ final class SceneContentTests: XCTestCase {
     stored.routes = previous.restorationData(accountId: state.account.id)
     view.saveRoutes(stored.routes, Data())
     XCTAssertFalse(stored.routes.isEmpty)
-    view.restore()
+    view.restore(testing: false)
     try await awaitFeature { view.router.showingCreation }
     XCTAssertTrue(stored.restored)
     XCTAssertEqual(view.router.selectedTab, .sync)
@@ -50,7 +50,7 @@ final class SceneContentTests: XCTestCase {
       XCTAssertEqual(view.router.selectedTab, tab)
     }
     view.select(.discover)()
-    view.restore()
+    view.restore(testing: true)
     XCTAssertEqual(view.router.selectedTab, .discover)
     view.open(model.webOrigin.url(path: ["settings"]))
     try await awaitFeature { view.router.selectedTab == .account }
@@ -143,6 +143,16 @@ extension SceneContentTests {
     let window = try hostFeature(MyVoyagesView(), app: model, router: view.router)
     defer { window.isHidden = true }
     await view.refresh()
+    XCTAssertEqual(view.status(voyage), "Saved on this iPhone")
+    let create = OutboxOperation(
+      accountId: state.account.id,
+      generation: state.account.generation,
+      voyageId: voyage.id,
+      kind: .create(voyage.fields)
+    )
+    model.workspace?.operations.append(create)
+    XCTAssertEqual(view.status(voyage), "Changes waiting to sync")
+    model.workspace?.operations[0].state = .canceled
     XCTAssertEqual(view.status(voyage), "Saved on this iPhone")
     view.selection.search = "wInter"
     view.selection.filter = "Drafts"

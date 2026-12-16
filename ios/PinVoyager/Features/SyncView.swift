@@ -19,18 +19,20 @@ struct SyncView: View {
           }
         }
         Section {
-          Button(model.syncing ? "Syncing" : "Sync now", systemImage: "arrow.triangle.2.circlepath")
-          { Task { await model.sync() } }.disabled(
+          Button(
+            model.syncing ? "Syncing" : "Sync now",
+            systemImage: "arrow.triangle.2.circlepath",
+            action: SettingsAction.run(model.sync)
+          ).disabled(
             model.syncing || model.offline || !model.nativeSupported
           )
           if let voyageId, let voyage = workspace.voyages.first(where: { $0.id == voyageId }) {
             NavigationLink("Open voyage", value: SceneDestination.localVoyage(voyageId))
             Button(
               voyage.uploadsPaused == true
-                ? "Resume uploads for voyage" : "Pause uploads for voyage"
-            ) {
-              Task { await model.toggleVoyageUploads(voyage, accountId: workspace.account.id) }
-            }
+                ? "Resume uploads for voyage" : "Pause uploads for voyage",
+              action: model.uploadToggle(for: voyage, in: workspace)
+            )
             if voyage.uploadsPaused == true {
               Text(
                 "Uploads paused for this voyage. Receipt checks and other changes can still synchronize."
@@ -38,9 +40,10 @@ struct SyncView: View {
             }
           }
           if voyageId == nil {
-            Button(workspace.policy.areUploadsPaused ? "Resume uploads" : "Pause uploads") {
-              model.syncPreference(.uploadsPaused).wrappedValue = !workspace.policy.areUploadsPaused
-            }
+            Button(
+              workspace.policy.areUploadsPaused ? "Resume uploads" : "Pause uploads",
+              action: model.uploadToggle(in: workspace)
+            )
             if workspace.policy.areUploadsPaused {
               Text(
                 "Photo uploads are paused. Receipt checks, metadata, and privacy changes can still synchronize."
@@ -217,36 +220,54 @@ struct SyncSettingsView: View {
           }
         }
       }
-      Section("Notifications") {
-        #if DEBUG
-          if AppBootstrap.isUITesting,
-            ProcessInfo.processInfo.arguments.contains("--notification-permission-diagnostics")
-          {
-            NotificationPermissionDiagnostics()
-          }
-        #endif
-        Toggle(
-          "Notify when publication completes",
-          isOn: model.publicationNotifications
-        ).disabled(model.workspace == nil)
-        Text(
-          "A local notification appears after the app learns that publication completed. iOS may delay that check until you reopen the app."
-        ).font(.footnote)
-        Link(
-          "Open notification settings",
-          destination: URL(string: UIApplication.openNotificationSettingsURLString)!
-        )
-      }
+      PublicationNotificationSettings()
       StorageSettingsSections()
       NavigationLink("Help", value: SceneDestination.help)
     }.navigationTitle("Sync and storage")
   }
 }
 
+struct PublicationNotificationSettings: View {
+  @Environment(AppModel.self)
+  private var model
+
+  #if DEBUG
+    let showDiagnostics: Bool
+
+    init(
+      isUITesting: Bool = AppBootstrap.isUITesting,
+      arguments: [String] = ProcessInfo.processInfo.arguments
+    ) {
+      showDiagnostics = isUITesting && arguments.contains("--notification-permission-diagnostics")
+    }
+  #endif
+
+  var body: some View {
+    Section("Notifications") {
+      #if DEBUG
+        if showDiagnostics {
+          NotificationPermissionDiagnostics()
+        }
+      #endif
+      Toggle(
+        "Notify when publication completes",
+        isOn: model.publicationNotifications
+      ).disabled(model.workspace == nil)
+      Text(
+        "A local notification appears after the app learns that publication completed. iOS may delay that check until you reopen the app."
+      ).font(.footnote)
+      Link(
+        "Open notification settings",
+        destination: URL(string: UIApplication.openNotificationSettingsURLString)!
+      )
+    }
+  }
+}
+
 #if DEBUG
   struct NotificationPermissionDiagnostics: View {
     @State
-    private var status: UNAuthorizationStatus?
+    var status: UNAuthorizationStatus?
 
     static func label(_ status: UNAuthorizationStatus) -> String {
       "Notification authorization: \(status == .notDetermined ? "notDetermined" : String(status.rawValue))"
@@ -327,7 +348,7 @@ struct HelpView: View {
   private var diagnostics: String {
     let references = model.workspace?.operations.compactMap(\.requestId) ?? []
     return
-      "PinVoyager \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1")\nRequest references: \(references.joined(separator: ", "))"
+      "PinVoyager \(AppVersion().shortVersion)\nRequest references: \(references.joined(separator: ", "))"
   }
 }
 
@@ -404,13 +425,22 @@ struct ReportView: View {
           }
         }
       }.navigationTitle("Report content").toolbar {
-        Button(report.queued ? "Done" : "Cancel") { dismiss() }
+        Button(report.queued ? "Done" : "Cancel", action: dismiss.callAsFunction)
       }
     }
   }
 }
 
 extension AppModel {
+  func uploadToggle(for voyage: LocalVoyage? = nil, in workspace: Workspace) -> () -> Void {
+    if let voyage {
+      let accountId = workspace.account.id
+      return SettingsAction.run { await self.toggleVoyageUploads(voyage, accountId: accountId) }
+    }
+    let paused = workspace.policy.areUploadsPaused
+    return { self.syncPreference(.uploadsPaused).wrappedValue = !paused }
+  }
+
   func toggleVoyageUploads(_ voyage: LocalVoyage, accountId: UUID) async {
     await perform {
       try await repository.setUploadsPaused(

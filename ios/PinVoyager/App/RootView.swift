@@ -14,11 +14,17 @@ struct RootView: View {
   @State
   private var restored = false
 
-  @SceneStorage("routes.v1")
-  private var savedRoutes = Data()
+  @SceneStorage
+  private var savedRoutes: Data
 
-  @AppStorage("activeAccountId")
-  private var savedAccount = ""
+  @AppStorage
+  private var savedAccount: String
+
+  init(model: AppModel) {
+    self.model = model
+    _savedRoutes = SceneStorage(wrappedValue: Data(), "routes.v1")
+    _savedAccount = AppStorage(wrappedValue: "", "activeAccountId")
+  }
 
   var body: SceneContent {
     SceneContent(
@@ -85,7 +91,7 @@ struct SceneContent: View {
     }
     .onChange(of: router.restorationData(accountId: model.activeAccountId), saveRoutes)
     .onChange(of: model.activeAccountId, accountChanged)
-    .onAppear(perform: restore)
+    .onAppear { restore(testing: AppBootstrap.isUITesting) }
     .onOpenURL(perform: open)
     .task { if !AppBootstrap.isUITesting { await model.activate() } }
     .environment(model)
@@ -137,10 +143,10 @@ struct SceneContent: View {
     router.accountChanged(from: previous, to: next)
   }
 
-  func restore() {
+  func restore(testing: Bool) {
     guard !restored else { return }
     #if DEBUG
-      if AppBootstrap.isUITesting {
+      if testing {
         DevelopmentFixtures.restoreNavigation(
           router,
           savedRoutes: savedRoutes,

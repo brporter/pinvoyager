@@ -251,7 +251,14 @@ extension AccountViewTests {
     let deletion = DeletionPreparation()
     await deletion.load(model: app)
     app.network = .wifi(constrained: false)
-    await deletion.confirm(model: app)
+    deletion.requestConfirmation()
+    XCTAssertTrue(deletion.confirming)
+    XCTAssertTrue(app.signedIn)
+    let confirm = SettingsAction.run(deletion.confirm, model: app)
+    confirm()
+    try await awaitFeature {
+      app.pendingDeletions.first?.status == .complete && !deletion.performing
+    }
     XCTAssertFalse(deletion.performing)
     XCTAssertNil(app.activeAccountId)
     let terminal = try XCTUnwrap(app.pendingDeletions.first)
@@ -671,5 +678,143 @@ extension AccountViewTests {
     XCTAssertTrue(app.signedIn)
     root.dismiss(animated: false)
     try await awaitFeature { root.presentedViewController == nil }
+  }
+}
+
+extension AccountViewTests {
+  func testVersionPresentationUsesBundleValuesAndIndependentFallbacks() {
+    let current = AppVersion(info: ["CFBundleShortVersionString": "2.4", "CFBundleVersion": "193"])
+    XCTAssertEqual(current.shortVersion, "2.4")
+    XCTAssertEqual(current.buildNumber, "193")
+    let partial = AppVersion(info: ["CFBundleShortVersionString": "1.5", "CFBundleVersion": 5])
+    XCTAssertEqual(partial.shortVersion, "1.5")
+    XCTAssertEqual(partial.buildNumber, "1")
+    let missing = AppVersion(info: nil)
+    XCTAssertEqual(missing.shortVersion, "0.1")
+    XCTAssertEqual(missing.buildNumber, "1")
+  }
+
+  func testCancelLinkingPreservesPendingNavigationWhileCancelingSignInClearsIt() {
+    let router = SceneRouter()
+    router.pendingRoute = .createVoyage
+    router.requestSignIn()
+    var dismissed = 0
+    router.cancelSignIn(linking: true) { dismissed += 1 }()
+    XCTAssertEqual(dismissed, 1)
+    XCTAssertTrue(router.showingSignIn)
+    XCTAssertEqual(router.pendingRoute, .createVoyage)
+    router.cancelSignIn(linking: false) { dismissed += 1 }()
+    XCTAssertEqual(dismissed, 2)
+    XCTAssertFalse(router.showingSignIn)
+    XCTAssertNil(router.pendingRoute)
+  }
+
+  func testCancelingSignOutPreservesPublicationWarningUntilKeepOpen() async throws {
+    let state = workspaceWithPhotos(remote: true)
+    let app = try await makeSettingsApp(state)
+    let departure = SignOutPresentation()
+    let voyageId = state.voyages[0].id
+    departure.publishedBeforeSignOut = [voyageId]
+    departure.confirming = true
+    departure.cancelConfirmation()
+    XCTAssertFalse(departure.confirming)
+    XCTAssertEqual(departure.publishedBeforeSignOut, [voyageId])
+    departure.keepOpen()
+    XCTAssertTrue(departure.publishedBeforeSignOut.isEmpty)
+    XCTAssertFalse(departure.signingOut)
+    XCTAssertTrue(app.signedIn)
+    let stored = try await app.store.read(accountId: state.account.id)
+    XCTAssertEqual(stored.account.access, .unlocked)
+  }
+
+  func testMissingProfileAndFailedEditsKeepAccountAccessible() async throws {
+    var state = unlockedWorkspace()
+    state.account.profile.displayName = nil
+    let app = try await makeSettingsApp(state)
+    let router = SceneRouter()
+    let editor = DisplayNameEditor()
+    let saved = await editor.save("traveler", model: app)
+    XCTAssertFalse(saved)
+    let error = try XCTUnwrap(editor.error)
+    let deletion = DeletionPreparation()
+    deletion.performing = true
+    deletion.error = "Could not verify"
+    for view in [
+      AnyView(AccountView()), AnyView(DisplayNameView(initialSetup: true, editor: editor)),
+      AnyView(DeleteAccountView(deletion: deletion)),
+    ] {
+      let window = try hostFeature(view.frame(height: 1600), app: app, router: router)
+      defer { window.isHidden = true }
+      await Task.yield()
+      XCTAssertEqual(editor.error, error)
+      XCTAssertNil(app.workspace?.account.profile.displayName)
+      XCTAssertTrue(app.signedIn)
+    }
+    XCTAssertNil(deletion.record)
+    XCTAssertTrue(app.pendingDeletions.isEmpty)
+    app.activeAccountId = nil
+    app.workspace = nil
+    let guest = try hostFeature(BlockedAccountsView(), app: app, router: router)
+    defer { guest.isHidden = true }
+    XCTAssertTrue(app.publicAccess.blocked.isEmpty)
+    XCTAssertFalse(router.showingSignIn)
+  }
+
+  func testSignInShowsProgressAndRecoveryAfterFailedSessionAcceptance() async throws {
+    let app = try await makeSettingsApp(
+      unlockedWorkspace(),
+      replies: [response(404, ""), response(404, "")]
+    )
+    app.network = .wifi(constrained: false)
+    app.workspace = nil
+    app.activeAccountId = nil
+    let data = try Data(
+      contentsOf: Fixtures.directory("api").appendingPathComponent("native_session_exchange.json")
+    )
+    let presentation = try authenticationAttempt(app, reply: HTTPResponse(status: 200, body: data))
+      .presentation
+    let router = SceneRouter()
+    let accepted = await presentation.signIn(provider: "google", ephemeral: false) { _ in
+      let window = try hostFeature(
+        SignInView(presentation: presentation).frame(height: 1600),
+        app: app,
+        router: router
+      )
+      defer { window.isHidden = true }
+      XCTAssertTrue(presentation.busy)
+      try await awaitFeature { app.capabilityChecked }
+      throw CocoaError(.fileWriteNoPermission)
+    }
+    XCTAssertFalse(accepted)
+    XCTAssertFalse(presentation.busy)
+    let error = try XCTUnwrap(presentation.error)
+    let failed = try hostFeature(
+      SignInView(presentation: presentation).frame(height: 1600),
+      app: app,
+      router: router
+    )
+    defer { failed.isHidden = true }
+    XCTAssertEqual(presentation.error, error)
+    XCTAssertNil(app.activeAccountId)
+    XCTAssertFalse(app.signedIn)
+  }
+
+  func testRefreshOptionsActionRecoversFromUnsupportedServer() async throws {
+    let bytes = try Data(
+      contentsOf: Fixtures.directory("api").appendingPathComponent("native_capabilities.json")
+    )
+    let app = try await makeSettingsApp(
+      unlockedWorkspace(),
+      replies: [response(404, ""), HTTPResponse(status: 200, body: bytes)]
+    )
+    app.network = .wifi(constrained: false)
+    let refresh = SettingsAction.run(app.checkCapabilities)
+    refresh()
+    try await awaitFeature { app.capabilityChecked }
+    XCTAssertFalse(app.nativeAuthenticationAvailable)
+    refresh()
+    try await awaitFeature { app.nativeAuthenticationAvailable }
+    XCTAssertTrue(app.nativeSupported)
+    XCTAssertNil(app.error)
   }
 }

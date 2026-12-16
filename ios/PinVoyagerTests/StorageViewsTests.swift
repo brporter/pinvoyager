@@ -90,7 +90,7 @@ extension StorageViewsTests {
     let toggle = settings.keepOriginals(model: app)
     await settings.refresh(model: app)
     XCTAssertEqual(settings.usage.unsyncedPhotos, 30)
-    settings.requestCleanup(changePreference: false)
+    settings.requestManualCleanup()
     XCTAssertTrue(settings.confirmCleanup)
     await settings.removeOriginals(model: app)
     XCTAssertTrue(toggle.wrappedValue)
@@ -170,7 +170,7 @@ extension StorageViewsTests {
     let archive = try XCTUnwrap(export.archive)
     defer { try? FileManager.default.removeItem(at: archive.deletingLastPathComponent()) }
     let host = try XCTUnwrap(window.rootViewController)
-    export.savingToFiles = true
+    export.saveToFiles()
     func picker(in parent: UIViewController?) -> UIDocumentPickerViewController? {
       guard let parent else { return nil }
       if let picker = parent as? UIDocumentPickerViewController { return picker }
@@ -242,5 +242,109 @@ extension StorageViewsTests {
     defer { window.isHidden = true }
     XCTAssertEqual(app.workspace?.voyages.map(\.id), state.voyages.map(\.id))
     XCTAssertNil(app.error)
+  }
+}
+
+extension StorageViewsTests {
+  func testCancelingCleanupDoesNotCarryThePreferenceChangeIntoManualCleanup() async throws {
+    var state = workspaceWithPhotos()
+    state.policy.keepOriginals = true
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let vault = try FileVault(root: root)
+    let app = try await makeSettingsApp(state, vault: vault)
+    let source = try XCTUnwrap(state.photos.first?.source)
+    let original = Data(repeating: 42, count: 10)
+    try await vault.write(original, relativePath: source.relativePath, accountId: state.account.id)
+    let storage = StorageSettingsPresentation()
+    let toggle = storage.keepOriginals(model: app)
+    toggle.wrappedValue = false
+    XCTAssertTrue(storage.confirmCleanup)
+    storage.cancelCleanup()
+    XCTAssertFalse(storage.confirmCleanup)
+    XCTAssertTrue(toggle.wrappedValue)
+    storage.requestManualCleanup()
+    XCTAssertTrue(storage.confirmCleanup)
+    let confirm = SettingsAction.run(storage.removeOriginals, model: app)
+    confirm()
+    try await awaitFeature { storage.usage.unsyncedPhotos == 10 }
+    let saved = try await app.store.read(accountId: state.account.id)
+    XCTAssertTrue(saved.policy.keepOriginals)
+    let bytes = try await vault.read(source.relativePath, accountId: state.account.id)
+    XCTAssertEqual(bytes, original)
+    XCTAssertNil(app.error)
+  }
+
+  func testDownloadConfirmationRemovesOnlySelectedOfflineVariants() async throws {
+    var state = workspaceWithPhotos(remote: true)
+    let account = state.account.id
+    let selected = state.voyages[0].id
+    var other = LocalVoyage(ownerId: account, fields: VoyageFields(title: "Another voyage"))
+    other.serverId = UUID()
+    state.voyages.append(other)
+    state.photos[1] = LocalPhoto(voyageId: other.id, filename: "other.jpg")
+    state.photos[1].serverId = UUID()
+    state.photos[1].transfer = .accepted
+    let removedPath = "downloads/first.webp"
+    let keptPath = "downloads/other.webp"
+    state.photos[0].offlineCopy = OfflinePhotoCopy(
+      revision: "7",
+      variants: ["display": removedPath],
+      byteCount: 2
+    )
+    state.photos[1].offlineCopy = OfflinePhotoCopy(
+      revision: "7",
+      variants: ["display": keptPath],
+      byteCount: 2
+    )
+    let source = try XCTUnwrap(state.photos[0].source)
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let vault = try FileVault(root: root)
+    for path in [removedPath, keptPath, source.relativePath] {
+      try await vault.write(Data([4, 5]), relativePath: path, accountId: account)
+    }
+    let app = try await makeSettingsApp(state, vault: vault)
+    let removal = DownloadRemoval()
+    let confirm = removal.confirm(model: app)
+    let select = removal.request(selected)
+    let showing = removal.confirming
+    XCTAssertFalse(showing.wrappedValue)
+    removal.request(other.id)()
+    XCTAssertTrue(showing.wrappedValue)
+    showing.wrappedValue = false
+    confirm()
+    XCTAssertNil(removal.voyageId)
+    select()
+    XCTAssertEqual(removal.voyageId, selected)
+    confirm()
+    confirm()
+    XCTAssertFalse(showing.wrappedValue)
+    try await awaitFeature {
+      app.workspace?.photos(for: selected).allSatisfy { $0.offlineCopy == nil } == true
+    }
+    let saved = try await app.store.read(accountId: account)
+    XCTAssertEqual(saved.photos(for: other.id).first?.offlineCopy?.variants["display"], keptPath)
+    let removed = try await vault.url(removedPath, accountId: account)
+    XCTAssertFalse(FileManager.default.fileExists(atPath: removed.path))
+    for path in [keptPath, source.relativePath] {
+      let bytes = try await vault.read(path, accountId: account)
+      XCTAssertEqual(bytes, Data([4, 5]))
+    }
+    XCTAssertNil(app.error)
+  }
+
+  func testGuestPickersHaveNoDraftsOrDownloads() async throws {
+    let app = try await makeSettingsApp(workspaceWithPhotos(remote: true))
+    app.workspace = nil
+    app.activeAccountId = nil
+    let router = SceneRouter()
+    for screen in [AnyView(ManageDownloadsView()), AnyView(ExportVoyagePickerView())] {
+      let window = try hostFeature(screen, app: app, router: router)
+      defer { window.isHidden = true }
+      XCTAssertTrue(app.localVoyages.isEmpty)
+      XCTAssertTrue(app.downloadingVoyages.isEmpty)
+      XCTAssertFalse(router.showingSignIn)
+    }
   }
 }

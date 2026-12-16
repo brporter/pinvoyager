@@ -25,9 +25,7 @@ struct StorageSettingsSections: View {
       .font(.footnote)
       if model.workspace != nil {
         NavigationLink("Manage downloads", value: SceneDestination.downloads)
-        Button("Remove uploaded originals") {
-          storage.requestCleanup(changePreference: false)
-        }
+        Button("Remove uploaded originals", action: storage.requestManualCleanup)
         NavigationLink("Export local draft", value: SceneDestination.export)
       }
       Button("Clear temporary cache") {
@@ -40,10 +38,12 @@ struct StorageSettingsSections: View {
     }
     .task(id: model.activeAccountId) { await storage.refresh(model: model) }
     .alert("Remove eligible uploaded originals?", isPresented: $storage.confirmCleanup) {
-      Button("Remove eligible originals", role: .destructive) {
-        Task { await storage.removeOriginals(model: model) }
-      }
-      Button("Cancel", role: .cancel) {}
+      Button(
+        "Remove eligible originals",
+        role: .destructive,
+        action: SettingsAction.run(storage.removeOriginals, model: model)
+      )
+      Button("Cancel", role: .cancel, action: storage.cancelCleanup)
     } message: {
       Text(
         "Export originals you want to keep first. Website variants and offline downloads do not contain the original file or its embedded metadata."
@@ -77,7 +77,14 @@ final class StorageSettingsPresentation {
     )
   }
 
-  func requestCleanup(changePreference: Bool) {
+  func requestManualCleanup() { requestCleanup(changePreference: false) }
+
+  func cancelCleanup() {
+    changePreference = false
+    confirmCleanup = false
+  }
+
+  private func requestCleanup(changePreference: Bool) {
     self.changePreference = changePreference
     confirmCleanup = true
   }
@@ -117,32 +124,61 @@ final class StorageSettingsPresentation {
   }
 }
 
+@MainActor
+@Observable
+final class DownloadRemoval {
+  private(set) var voyageId: UUID?
+
+  var confirming: Binding<Bool> {
+    Binding(
+      get: { self.voyageId != nil },
+      set: { if !$0 { self.voyageId = nil } }
+    )
+  }
+
+  func request(_ id: UUID) -> () -> Void {
+    { self.voyageId = id }
+  }
+
+  func confirm(model: AppModel) -> () -> Void {
+    {
+      guard let id = self.voyageId else { return }
+      self.voyageId = nil
+      Task { await model.removeOwnerCopy(id) }
+    }
+  }
+}
+
 struct ManageDownloadsView: View {
   @Environment(AppModel.self)
   private var model
 
   @State
-  private var removing: LocalVoyage?
+  private var removal = DownloadRemoval()
 
   var body: some View {
     List {
-      ForEach(model.localVoyages.filter { $0.serverId != nil }) { voyage in
-        Section(voyage.fields.title) {
-          let photos = model.workspace?.photos(for: voyage.id) ?? []
-          let copies = photos.compactMap(\.offlineCopy)
-          Text("\(copies.count) of \(photos.count) photos saved for offline use")
-          if let date = copies.map(\.savedAt).min() {
-            Text("Last saved \(date.formatted())").font(.caption)
+      if let workspace = model.workspace {
+        ForEach(model.localVoyages.filter { $0.serverId != nil }) { voyage in
+          Section(voyage.fields.title) {
+            let photos = workspace.photos(for: voyage.id)
+            let copies = photos.compactMap(\.offlineCopy)
+            Text("\(copies.count) of \(photos.count) photos saved for offline use")
+            if let date = copies.map(\.savedAt).min() {
+              Text("Last saved \(date.formatted())").font(.caption)
+            }
+            Button(
+              model.downloadingVoyages.contains(voyage.id)
+                ? "Downloading" : "Download or resume owner copy"
+            ) {
+              Task { await model.downloadOwnerCopy(voyage.id) }
+            }.disabled(
+              model.offline || !model.signedIn || model.downloadingVoyages.contains(voyage.id)
+            )
+            if !copies.isEmpty {
+              Button("Remove download", role: .destructive, action: removal.request(voyage.id))
+            }
           }
-          Button(
-            model.downloadingVoyages.contains(voyage.id)
-              ? "Downloading" : "Download or resume owner copy"
-          ) {
-            Task { await model.downloadOwnerCopy(voyage.id) }
-          }.disabled(
-            model.offline || !model.signedIn || model.downloadingVoyages.contains(voyage.id)
-          )
-          if !copies.isEmpty { Button("Remove download", role: .destructive) { removing = voyage } }
         }
       }
       Text(
@@ -152,16 +188,10 @@ struct ManageDownloadsView: View {
     }.navigationTitle("Manage downloads")
       .confirmationDialog(
         "Remove this voyage's offline download?",
-        isPresented: Binding(
-          get: { removing != nil },
-          set: { if !$0 { removing = nil } }
-        ),
+        isPresented: removal.confirming,
         titleVisibility: .visible
       ) {
-        Button("Remove download", role: .destructive) {
-          if let voyage = removing { Task { await model.removeOwnerCopy(voyage.id) } }
-          removing = nil
-        }
+        Button("Remove download", role: .destructive, action: removal.confirm(model: model))
       } message: {
         Text(
           "Imported originals and website photos are kept. Connect again to download another owner copy."
@@ -255,7 +285,7 @@ struct ExportVoyageView: View {
       if export.preparing { ProgressView("Preparing export") }
       if let export = export.archive {
         ShareLink("Export local work", item: export)
-        Button("Save export to Files") { self.export.savingToFiles = true }
+        Button("Save export to Files", action: self.export.saveToFiles)
       }
     }.navigationTitle("Export voyage")
       .task { await export.load(model: model, voyageId: voyageId) }
@@ -271,6 +301,8 @@ struct ExportVoyageView: View {
 @Observable
 final class VoyageExport {
   var savingToFiles = false
+
+  func saveToFiles() { savingToFiles = true }
   private(set) var preview: FileVault.ExportPreview?
   private(set) var archive: URL?
   private(set) var preparing = false

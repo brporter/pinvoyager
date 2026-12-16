@@ -38,6 +38,7 @@ struct RemoteVoyageView: View {
 
   var body: some View {
     let voyage = content.voyage
+    let refresh = content.refreshAction(id: id, model: model)
     Group {
       if model.offline {
         ContentUnavailableView(
@@ -103,7 +104,7 @@ struct RemoteVoyageView: View {
             if voyage.photos.isEmpty { ContentUnavailableView("No photos", systemImage: "photo") }
           }.padding()
         }
-        .refreshable { await content.load(id: id, model: model) }
+        .refreshable(action: refresh)
         .toolbar {
           if voyage.published {
             ShareLink(
@@ -127,21 +128,19 @@ struct RemoteVoyageView: View {
           }
         }
       } else if let error = content.error {
-        ErrorNotice(message: error) { Task { await content.load(id: id, model: model) } }
+        ErrorNotice(message: error) { Task { await refresh() } }
       } else {
         ProgressView("Loading voyage")
       }
     }
-    .navigationTitle(
-      content.loadedAccess == model.publicAccess ? voyage?.title ?? "Voyage" : "Voyage"
-    )
+    .navigationTitle(content.navigationTitle(for: model.publicAccess))
     .navigationBarTitleDisplayMode(.inline)
     .task(id: RemoteRefreshRequest(access: model.publicAccess, active: phase == .active)) {
       content.invalidate()
       guard phase == .active else { return }
       try? await ForegroundPolling.observe { () -> [String]? in
         guard !model.offline, phase == .active else { return nil }
-        await content.load(id: id, model: model)
+        await refresh()
         guard let photos = content.voyage?.photos,
           photos.contains(where: { $0.variantStatus == .pending })
         else { return nil }
@@ -182,6 +181,15 @@ final class RemoteVoyagePresentation {
   var selectedMapPhoto: UUID?
 
   var galleryAnchor: UUID?
+
+  func navigationTitle(for access: PublicAccess) -> String {
+    guard loadedAccess == access, let voyage else { return "Voyage" }
+    return voyage.title
+  }
+
+  func refreshAction(id: UUID, model: AppModel) -> @Sendable () async -> Void {
+    { await self.load(id: id, model: model) }
+  }
 
   func invalidate() {
     voyage = nil
@@ -285,6 +293,18 @@ extension AppModel {
   }
 }
 
+@MainActor
+@Observable
+final class ProfileNavigation {
+  var reporting = false
+
+  func reportTraveler() { reporting = true }
+
+  func myVoyages(in router: SceneRouter) -> () -> Void {
+    { router.selectedTab = .voyages }
+  }
+}
+
 struct ProfileView: View {
   @Environment(AppModel.self)
   private var model
@@ -294,20 +314,29 @@ struct ProfileView: View {
 
   let identifier: String
 
-  init(identifier: String, presentation: ProfilePresentation? = nil) {
+  init(
+    identifier: String,
+    presentation: ProfilePresentation? = nil,
+    navigation: ProfileNavigation = ProfileNavigation()
+  ) {
     self.identifier = identifier
     _presentation = State(initialValue: presentation)
+    _navigation = State(initialValue: navigation)
   }
 
   @State
   private var presentation: ProfilePresentation?
 
   @State
-  private var reporting = false
+  private var navigation: ProfileNavigation
 
   var body: some View {
+    @Bindable
+    var navigation = navigation
     List {
-      if let profile = presentation?.profile, presentation?.loadedAccess == model.publicAccess {
+      if let presentation, let profile = presentation.profile,
+        presentation.loadedAccess == model.publicAccess
+      {
         if model.workspace?.blockedAccounts.contains(profile.user.id) == true {
           Text("Traveler blocked")
         } else {
@@ -322,16 +351,16 @@ struct ProfileView: View {
               ])
             )
             if profile.user.id == model.activeAccountId {
-              Button("My Voyages") { router.selectedTab = .voyages }
+              Button("My Voyages", action: navigation.myVoyages(in: router))
             }
           }
-          if presentation?.voyages.isEmpty == true {
+          if presentation.voyages.isEmpty {
             ContentUnavailableView("No public voyages", systemImage: "map")
           }
-          ForEach(presentation?.voyages ?? []) { VoyageCard(voyage: $0) }
-          if presentation?.cursor != nil {
+          ForEach(presentation.voyages) { VoyageCard(voyage: $0) }
+          if presentation.cursor != nil {
             Button("Load more") { Task { await load(refresh: false) } }.disabled(
-              presentation?.loading == true
+              presentation.loading
             )
           }
         }
@@ -353,13 +382,13 @@ struct ProfileView: View {
           self.presentation ?? ProfilePresentation(identifier: identifier, client: model.client)
         self.presentation = presentation
         presentation.invalidate()
-        await load(refresh: true)
+        await refresh()
       }
-      .refreshable { await load(refresh: true) }
+      .refreshable(action: refresh)
       .toolbar {
         if let profile = presentation?.profile, profile.user.id != model.activeAccountId {
           Menu("More", systemImage: "ellipsis") {
-            Button("Report traveler") { reporting = true }
+            Button("Report traveler", action: navigation.reportTraveler)
             Button(
               "Block traveler",
               role: .destructive,
@@ -368,12 +397,14 @@ struct ProfileView: View {
           }
         }
       }
-      .sheet(isPresented: $reporting, onDismiss: router.sheetDismissed) {
+      .sheet(isPresented: $navigation.reporting, onDismiss: router.sheetDismissed) {
         if let profile = presentation?.profile {
           ReportView(traveler: profile.user)
         }
       }
   }
+
+  private func refresh() async { await load(refresh: true) }
 
   private func load(refresh: Bool) async {
     await presentation?.load(refresh: refresh, access: model.publicAccess) {

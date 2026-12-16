@@ -197,9 +197,14 @@ extension FeatureRenderingTests {
         close: { XCTFail() }
       )
       XCTAssertFalse(form.disabled)
+      XCTAssertEqual(form.choice("unassigned").wrappedValue, .needsChoice)
+      XCTAssertEqual(form.photoName(.local(UUID())), "Saved photograph")
       XCTAssertEqual(form.photoName(.website(web)), state.photos[0].filename)
       XCTAssertEqual(form.photoName(.website(arriving)), "Website photo 1")
       _ = form.photoOptions.content(.append)
+      for photo in state.photos {
+        render(form.savedPhoto(photo, websiteIDs: Set(review.websitePhotos)), model: model)
+      }
       if choice == nil {
         session.draft.makePrivate = nil
       } else {
@@ -336,6 +341,7 @@ extension FeatureRenderingTests {
     operation.state = .conflict
     state.operations = [operation]
     let session = ResolutionSession()
+    XCTAssertTrue(session.photos(for: voyage.id, model: model).isEmpty)
     await session.load(model: model, operation: operation)
     XCTAssertTrue(session.error?.contains("No remote voyage") == true)
     XCTAssertNil(session.save(model: model, operation: operation) { XCTFail() })
@@ -467,13 +473,15 @@ extension FeatureRenderingTests {
       UIColor.systemBlue.setFill()
       $0.fill(CGRect(x: 0, y: 0, width: 80, height: 60))
     }
-    let saved = await recovery.save(
-      .replacement(ReplacementImage(bytes: bytes)),
-      photo: photo,
+    var dismissed = false
+    let form = RecoveryForm(
       model: model,
-      publicConsent: false
+      photo: photo,
+      recovery: recovery,
+      close: { dismissed = true }
     )
-    XCTAssertTrue(saved)
+    await form.recover(.replacement(ReplacementImage(bytes: bytes)))
+    XCTAssertTrue(dismissed)
     XCTAssertFalse(recovery.working)
     XCTAssertNil(recovery.error)
     let photos = try XCTUnwrap(model.workspace?.photos)
@@ -559,7 +567,9 @@ extension FeatureRenderingTests {
     app.network = .wifi(constrained: false)
     await session.load(model: app, operation: operation)
     XCTAssertTrue(session.unavailable)
+    session.error = "Could not restore this voyage"
     render(ConflictResolutionView(operation: operation, session: session), model: app)
+    session.error = nil
     XCTAssertEqual(app.localVoyages.count, 1)
     app.network = .offline
     var dismissed = false

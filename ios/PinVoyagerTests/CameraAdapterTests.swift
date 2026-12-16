@@ -255,7 +255,67 @@ extension CameraAdapterTests {
       XCTAssertTrue(probe.devices.isEmpty)
     }
     #if targetEnvironment(simulator)
-      XCTAssertNil(try CaptureEngine.cameraInput(position: .back))
+      if AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back) == nil {
+        let hardware = CaptureEngine(box: CaptureSessionBox(session: probe))
+        do {
+          try await hardware.configure()
+          XCTFail("A missing system camera cannot be configured")
+        } catch {
+          XCTAssertEqual(error as? CameraError, .unavailable)
+          XCTAssertTrue(probe.devices.isEmpty)
+          XCTAssertEqual(probe.commits, 2)
+        }
+      }
     #endif
+  }
+}
+
+private enum CameraHardwareProbe: CameraHardware {
+  struct CaptureInput: CameraInput {
+    let device: AVCaptureDevice.Position
+
+    init(device: AVCaptureDevice.Position) throws {
+      guard device == .front else { throw CameraError.unavailable }
+      self.device = device
+    }
+  }
+
+  static func requestAccess(for mediaType: AVMediaType) async -> Bool {
+    XCTAssertEqual(mediaType, .video)
+    return false
+  }
+
+  static func `default`(
+    _ type: AVCaptureDevice.DeviceType,
+    for mediaType: AVMediaType?,
+    position: AVCaptureDevice.Position
+  ) -> AVCaptureDevice.Position? {
+    XCTAssertEqual(type, .builtInWideAngleCamera)
+    XCTAssertEqual(mediaType, .video)
+    return position == .unspecified ? nil : position
+  }
+}
+
+extension CameraAdapterTests {
+  func testHardwareSelectionAndInputFailure() throws {
+    let selected = try XCTUnwrap(CameraHardwareProbe.input(at: .front))
+    XCTAssertEqual(selected.device, .front)
+    XCTAssertNil(try CameraHardwareProbe.input(at: .unspecified))
+    XCTAssertThrowsError(try CameraHardwareProbe.input(at: .back)) {
+      XCTAssertEqual($0 as? CameraError, .unavailable)
+    }
+  }
+
+  func testAccessDenialPreventsSessionConfiguration() async {
+    let session = CaptureProbe()
+    let engine = CaptureEngine(
+      box: CaptureSessionBox(session: session),
+      makeInput: Self.metadataInput
+    )
+    let camera = CameraController(engine: engine, hardware: CameraHardwareProbe.self)
+    await camera.start()
+    XCTAssertEqual(camera.error, CameraError.permission.localizedDescription)
+    XCTAssertEqual(session.commits, 0)
+    XCTAssertEqual(session.starts, 0)
   }
 }

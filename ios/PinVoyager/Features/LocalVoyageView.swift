@@ -169,7 +169,9 @@ struct LocalVoyageView: View {
       .task(
         id: LocalRefreshRequest(voyageId: id, access: model.publicAccess, active: phase == .active)
       ) {
-        await actions.observe(id, model: model) { !AppBootstrap.isUITesting && phase == .active }
+        await actions.observe(id, model: model) {
+          actions.canRefresh(phase: phase, testing: AppBootstrap.isUITesting)
+        }
       }
       .onChange(of: router.ownerAction, initial: true) { _, action in
         switch action {
@@ -391,6 +393,10 @@ final class VoyageOwnerActions {
         )
       }
     }
+  }
+
+  func canRefresh(phase: ScenePhase, testing: Bool) -> Bool {
+    !testing && phase == .active
   }
 
   func observe(_ id: UUID, model: AppModel, isActive: () -> Bool) async {

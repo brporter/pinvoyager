@@ -210,25 +210,36 @@ struct ResolutionForm: View {
 
   @ViewBuilder
   private func photoComparison(_ review: ConflictReview) -> some View {
-    let photos = model.workspace?.photos(for: review.voyageId) ?? []
+    let photos = session.photos(for: review.voyageId, model: model)
     let websiteIDs = Set(review.websitePhotos)
     Section("Your saved photo order") {
-      ForEach(photos) { photo in
-        VStack(alignment: .leading) {
-          Text(photo.filename)
-          if let id = photo.serverId, !websiteIDs.contains(id) {
-            Text("Deleted on the website").font(.caption)
-          } else if photo.serverId == nil {
-            Text("Added on this iPhone").font(.caption)
-          }
-        }
-      }
+      ForEach(photos) { photo in savedPhoto(photo, websiteIDs: websiteIDs) }
     }
     Section("Website photo order") {
       ForEach(review.websitePhotos, id: \.self) { id in
         Text(photoName(.website(id)))
       }
     }
+    photoResolution(photos, review: review, websiteIDs: websiteIDs)
+  }
+
+  func savedPhoto(_ photo: LocalPhoto, websiteIDs: Set<UUID>) -> some View {
+    VStack(alignment: .leading) {
+      Text(photo.filename)
+      if let id = photo.serverId, !websiteIDs.contains(id) {
+        Text("Deleted on the website").font(.caption)
+      } else if photo.serverId == nil {
+        Text("Added on this iPhone").font(.caption)
+      }
+    }
+  }
+
+  @ViewBuilder
+  private func photoResolution(
+    _ photos: [LocalPhoto],
+    review: ConflictReview,
+    websiteIDs: Set<UUID>
+  ) -> some View {
     Section("Resolve photo membership and order") {
       Picker("Photo resolution", selection: $session.draft.photoReview) {
         Text("Choose a photo resolution").tag(ResolutionDraft.PhotoReview?.none)
@@ -377,8 +388,12 @@ final class ResolutionSession {
     ConflictReviewService(store: model.store, remote: model.client)
   }
 
+  func photos(for id: UUID, model: AppModel) -> [LocalPhoto] {
+    model.workspace?.photos(for: id) ?? []
+  }
+
   private func display(_ value: ConflictReview, model: AppModel) {
-    draft = ResolutionDraft(value, photos: model.workspace?.photos(for: value.voyageId) ?? [])
+    draft = ResolutionDraft(value, photos: photos(for: value.voyageId, model: model))
   }
 
   func load(model: AppModel, operation: OutboxOperation) async {
