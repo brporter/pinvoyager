@@ -56,8 +56,10 @@ final class StorageViewsTests: XCTestCase {
     XCTAssertNil(app.error)
   }
 
-  func testExportPickerReturnsOnlyFirstDestinationAndSignalsCancellation() {
-    let url = URL.temporaryDirectory.appendingPathComponent("draft.zip")
+  func testExportPickerReturnsOnlyFirstDestinationAndSignalsCancellation() throws {
+    let url = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".zip")
+    try Data("draft".utf8).write(to: url)
+    defer { try? FileManager.default.removeItem(at: url) }
     var results: [URL?] = []
     let coordinator = ExportFilesPicker(url: url) { results.append($0) }.makeCoordinator()
     let picker = UIDocumentPickerViewController(forExporting: [url], asCopy: true)
