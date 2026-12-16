@@ -6,11 +6,33 @@ import PinVoyagerDomain
 import SwiftUI
 import UniformTypeIdentifiers
 
+protocol CameraSession: AnyObject {
+  var previewSession: AVCaptureSession? { get }
+  var sessionPreset: AVCaptureSession.Preset { get set }
+  var inputs: [AVCaptureInput] { get }
+  var outputs: [AVCaptureOutput] { get }
+  var isRunning: Bool { get }
+
+  func beginConfiguration()
+  func commitConfiguration()
+  func canAddInput(_ input: AVCaptureInput) -> Bool
+  func addInput(_ input: AVCaptureInput)
+  func removeInput(_ input: AVCaptureInput)
+  func canAddOutput(_ output: AVCaptureOutput) -> Bool
+  func addOutput(_ output: AVCaptureOutput)
+  func startRunning()
+  func stopRunning()
+}
+
+extension AVCaptureSession: CameraSession {
+  var previewSession: AVCaptureSession? { self }
+}
+
 // AVFoundation owns synchronization; only the capture actor mutates the session.
 final class CaptureSessionBox: @unchecked Sendable {
-  let session: AVCaptureSession
+  let session: any CameraSession
 
-  init(session: AVCaptureSession = AVCaptureSession()) { self.session = session }
+  init(session: any CameraSession = AVCaptureSession()) { self.session = session }
 }
 
 protocol PhotoCapturing: Sendable {
@@ -290,7 +312,7 @@ private struct CameraPreview: UIViewRepresentable {
 
   func makeUIView(context: Context) -> Preview {
     let view = Preview()
-    view.layerView.session = box.session
+    view.layerView.session = box.session.previewSession
     view.layerView.videoGravity = .resizeAspectFill
     return view
   }

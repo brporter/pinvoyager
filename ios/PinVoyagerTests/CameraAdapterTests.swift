@@ -12,34 +12,35 @@ private final class LocationProbe: CLLocationManager {
   override func stopUpdatingLocation() { events.append("stop") }
 }
 
-private final class CaptureProbe: AVCaptureSession {
+private final class CaptureProbe: CameraSession {
+  var previewSession: AVCaptureSession? { nil }
   var devices: [AVCaptureInput] = []
   var targets: [AVCaptureOutput] = []
   var starts = 0
   var stops = 0
   var commits = 0
   var committed: XCTestExpectation?
-  override var sessionPreset: AVCaptureSession.Preset {
+  var sessionPreset: AVCaptureSession.Preset {
     get { .photo }
     set { XCTAssertEqual(newValue, .photo) }
   }
   var acceptsInput = true
   var acceptsOutput = true
-  override var inputs: [AVCaptureInput] { devices }
-  override var outputs: [AVCaptureOutput] { targets }
-  override var isRunning: Bool { starts > stops }
-  override func startRunning() { starts += 1 }
-  override func stopRunning() { stops += 1 }
-  override func beginConfiguration() {}
-  override func commitConfiguration() {
+  var inputs: [AVCaptureInput] { devices }
+  var outputs: [AVCaptureOutput] { targets }
+  var isRunning: Bool { starts > stops }
+  func startRunning() { starts += 1 }
+  func stopRunning() { stops += 1 }
+  func beginConfiguration() {}
+  func commitConfiguration() {
     commits += 1
     committed?.fulfill()
   }
-  override func canAddInput(_ input: AVCaptureInput) -> Bool { acceptsInput }
-  override func addInput(_ input: AVCaptureInput) { devices.append(input) }
-  override func removeInput(_ input: AVCaptureInput) { devices.removeAll { $0 === input } }
-  override func canAddOutput(_ output: AVCaptureOutput) -> Bool { acceptsOutput }
-  override func addOutput(_ output: AVCaptureOutput) { targets.append(output) }
+  func canAddInput(_ input: AVCaptureInput) -> Bool { acceptsInput }
+  func addInput(_ input: AVCaptureInput) { devices.append(input) }
+  func removeInput(_ input: AVCaptureInput) { devices.removeAll { $0 === input } }
+  func canAddOutput(_ output: AVCaptureOutput) -> Bool { acceptsOutput }
+  func addOutput(_ output: AVCaptureOutput) { targets.append(output) }
 }
 
 @MainActor
