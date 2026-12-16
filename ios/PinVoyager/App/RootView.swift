@@ -165,7 +165,7 @@ struct RootView: View {
   }
 
   @ViewBuilder
-  private func accountDestination(_ destination: SceneDestination) -> some View {
+  func accountDestination(_ destination: SceneDestination) -> some View {
     switch destination {
     case .voyage(let id): RemoteVoyageView(id: id)
     case .profile(let identifier): ProfileView(identifier: identifier)

@@ -12,21 +12,12 @@ struct ConflictResolutionView: View {
   let operation: OutboxOperation
 
   @State
-  private var draft: ResolutionDraft
+  private var session: ResolutionSession
 
   init(operation: OutboxOperation, draft: ResolutionDraft = ResolutionDraft()) {
     self.operation = operation
-    _draft = State(initialValue: draft)
+    _session = State(initialValue: ResolutionSession(draft: draft))
   }
-
-  @State
-  private var finished = false
-
-  @State
-  private var saving = false
-
-  @State
-  private var savedLocally = false
 
   @State
   private var publicConsent = false
@@ -38,9 +29,6 @@ struct ConflictResolutionView: View {
     }
   }
 
-  @State
-  private var persistenceTask: Task<Void, Never>?
-
   private var requiresVisibilityReview: Bool {
     if case .unpublish = operation.kind { true } else { false }
   }
@@ -48,19 +36,13 @@ struct ConflictResolutionView: View {
   @State
   private var discardConfirmation = false
 
-  @State
-  private var unavailable = false
-
-  @State
-  private var error: String?
-
   private var voyage: LocalVoyage? {
-    model.workspace?.voyages.first { $0.id == operation.voyageId }
+    session.voyage(model, operation)
   }
 
   var body: some View {
     Form {
-      if voyage != nil, let review = draft.review {
+      if voyage != nil, let review = session.draft.review {
         Section {
           Text(
             "This voyage changed on the website. Choose which values to keep. Your saved photo files are preserved."
@@ -69,7 +51,7 @@ struct ConflictResolutionView: View {
         if requiresVisibilityReview {
           Section("Website visibility") {
             VisibilityLabel(published: review.published)
-            Picker("Visibility resolution", selection: $draft.makePrivate) {
+            Picker("Visibility resolution", selection: $session.draft.makePrivate) {
               Text("Choose a version").tag(Bool?.none)
               Text("Keep website visibility").tag(Optional(false))
               Text("Make voyage private").tag(Optional(true))
@@ -102,7 +84,7 @@ struct ConflictResolutionView: View {
         if !requiresVisibilityReview {
           Section("Public location preview") {
             PrecisionPreview(
-              granularity: draft.workingReview?.resolvedFields.granularity
+              granularity: session.draft.workingReview?.resolvedFields.granularity
                 ?? review.website.granularity,
               coordinate: model.workspace?.photos(for: review.voyageId).compactMap(\.coordinate)
                 .first
@@ -110,25 +92,28 @@ struct ConflictResolutionView: View {
           }
         }
         if requiresPhotoReview { photoComparison(review) }
-        Button(model.offline ? "Save resolution on this iPhone" : "Save resolution") { save() }
-          .disabled(
-            saving
-              || (!model.offline
-                && ((requiresVisibilityReview
-                  ? draft.makePrivate == nil : draft.workingReview?.fieldsChosen != true)
-                  || (requiresPhotoReview && draft.photoReview == nil)))
-          )
-        if savedLocally { Label("Resolution saved on this iPhone", systemImage: "iphone") }
+        Button(model.offline ? "Save resolution on this iPhone" : "Save resolution") {
+          session.save(model: model, operation: operation) { dismiss() }
+        }
+        .disabled(
+          session.saving
+            || (!model.offline
+              && ((requiresVisibilityReview
+                ? session.draft.makePrivate == nil
+                : session.draft.workingReview?.fieldsChosen != true)
+                || (requiresPhotoReview && session.draft.photoReview == nil)))
+        )
+        if session.savedLocally { Label("Resolution saved on this iPhone", systemImage: "iphone") }
         if model.offline {
           Text(
             "Your choices can be saved locally. Connect to submit a revision-checked resolution."
           )
         }
-        if let error { ErrorNotice(message: error) }
-      } else if unavailable {
+        if let error = session.error { ErrorNotice(message: error) }
+      } else if session.unavailable {
         Section {
           Text(
-            "The destination is unavailable. A missing voyage may have been deleted or its access may have changed. Your saved work remains on this device."
+            "The destination is session.unavailable. A missing voyage may have been deleted or its access may have changed. Your saved work remains on this device."
           )
           Button("Keep as a new private voyage") {
             if let account = model.activeAccountId, let id = voyage?.id, let vault = model.vault {
@@ -141,7 +126,7 @@ struct ConflictResolutionView: View {
                   await model.reloadWorkspace()
                   model.scheduleSync()
                   dismiss()
-                } catch { self.error = error.localizedDescription }
+                } catch { session.error = error.localizedDescription }
               }
             }
           }
@@ -150,48 +135,44 @@ struct ConflictResolutionView: View {
           ).font(.footnote)
           NavigationLink("Export local work", value: SceneDestination.export)
           Button("Discard local work", role: .destructive) { discardConfirmation = true }
-          if let error { ErrorNotice(message: error) }
+          if let error = session.error { ErrorNotice(message: error) }
         }
-      } else if let error {
-        ErrorNotice(message: error) { Task { await load() } }
+      } else if let error = session.error {
+        ErrorNotice(message: error) {
+          Task { await session.load(model: model, operation: operation) }
+        }
       } else {
         ProgressView("Loading website version")
       }
-    }.navigationTitle("Resolve changes").task { await load() }
-      .confirmationDialog(
-        "Discard this voyage's local files and edits?",
-        isPresented: $discardConfirmation,
-        titleVisibility: .visible
-      ) {
-        Button("Discard files and edits", role: .destructive) {
-          guard let account = model.activeAccountId, let id = voyage?.id,
-            let discard = model.localDiscard
-          else { return }
-          Task {
-            do {
-              try await discard.discardUnavailable(accountId: account, voyageId: id)
-              await model.reloadWorkspace()
-              dismiss()
-            } catch { self.error = error.localizedDescription }
-          }
-        }
-      } message: {
-        Text(
-          "Export anything you want to keep first. This removes local sources and working copies and stops their pending work. It does not delete another website voyage."
-        )
-      }
-      .toolbar { if draft.photoReview == .arrange { EditButton() } }
-      .onChange(of: draft.workingReview) { _, value in
-        guard !finished, !saving, let value, let account = model.activeAccountId else { return }
-        let previous = persistenceTask
-        previous?.cancel()
-        persistenceTask = Task {
-          await previous?.value
-          guard !Task.isCancelled else { return }
-          do { try await service.save(value, accountId: account, operationId: operation.id) } catch
-          { self.error = error.localizedDescription }
+    }.navigationTitle("Resolve changes").task {
+      await session.load(model: model, operation: operation)
+    }
+    .confirmationDialog(
+      "Discard this voyage's local files and edits?",
+      isPresented: $discardConfirmation,
+      titleVisibility: .visible
+    ) {
+      Button("Discard files and edits", role: .destructive) {
+        guard let account = model.activeAccountId, let id = voyage?.id,
+          let discard = model.localDiscard
+        else { return }
+        Task {
+          do {
+            try await discard.discardUnavailable(accountId: account, voyageId: id)
+            await model.reloadWorkspace()
+            dismiss()
+          } catch { session.error = error.localizedDescription }
         }
       }
+    } message: {
+      Text(
+        "Export anything you want to keep first. This removes local sources and working copies and stops their pending work. It does not delete another website voyage."
+      )
+    }
+    .toolbar { if session.draft.photoReview == .arrange { EditButton() } }
+    .onChange(of: session.draft.workingReview) { _, value in
+      session.persist(value, model: model, operation: operation)
+    }
   }
 
   @ViewBuilder
@@ -209,8 +190,8 @@ struct ConflictResolutionView: View {
       Picker(
         label,
         selection: Binding(
-          get: { draft.choices[key] ?? .needsChoice },
-          set: { draft.choices[key] = $0 }
+          get: { session.draft.choices[key] ?? .needsChoice },
+          set: { session.draft.choices[key] = $0 }
         )
       ) {
         Text("Choose a version").tag(FieldResolution.needsChoice)
@@ -242,7 +223,7 @@ struct ConflictResolutionView: View {
       }
     }
     Section("Resolve photo membership and order") {
-      Picker("Photo resolution", selection: $draft.photoReview) {
+      Picker("Photo resolution", selection: $session.draft.photoReview) {
         Text("Choose a photo resolution").tag(ResolutionDraft.PhotoReview?.none)
         ForEach(ResolutionDraft.PhotoReview.allCases, id: \.self) {
           Text($0.rawValue).tag(Optional($0))
@@ -250,10 +231,10 @@ struct ConflictResolutionView: View {
       }
       Text("Website deletions stay deleted. Local original files remain available in your export.")
     }
-    if draft.photoReview == .arrange {
+    if session.draft.photoReview == .arrange {
       Section("Combined photo order") {
-        ForEach(draft.combined, id: \.self) { Text(photoName($0)) }
-          .onMove { draft.combined.move(fromOffsets: $0, toOffset: $1) }
+        ForEach(session.draft.combined, id: \.self) { Text(photoName($0)) }
+          .onMove { session.draft.combined.move(fromOffsets: $0, toOffset: $1) }
       }
     }
     let removed = photos.filter {
@@ -268,7 +249,7 @@ struct ConflictResolutionView: View {
           VStack(alignment: .leading) {
             Text(photo.filename)
             Button(
-              draft.readded.contains(photo.id)
+              session.draft.readded.contains(photo.id)
                 ? "Added with a new upload identity" : "Add again as a new photo"
             ) {
               guard let account = model.activeAccountId else { return }
@@ -279,12 +260,14 @@ struct ConflictResolutionView: View {
                     photoId: photo.id,
                     publicConsent: publicConsent
                   )
-                  draft.combined.append(.local(id))
-                  draft.readded.insert(photo.id)
+                  session.draft.combined.append(.local(id))
+                  session.draft.readded.insert(photo.id)
                   await model.reloadWorkspace()
-                } catch { self.error = error.localizedDescription }
+                } catch { session.error = error.localizedDescription }
               }
-            }.disabled(draft.readded.contains(photo.id) || (review.published && !publicConsent))
+            }.disabled(
+              session.draft.readded.contains(photo.id) || (review.published && !publicConsent)
+            )
           }
         }
       }
@@ -300,35 +283,68 @@ struct ConflictResolutionView: View {
     }
     if let photo { return photo.filename }
     if case .website(let id) = item,
-      let position = draft.review?.websitePhotos.firstIndex(of: id)
+      let position = session.draft.review?.websitePhotos.firstIndex(of: id)
     {
       return "Website photo \(position + 1)"
     }
     return "Saved photograph"
   }
+}
 
-  private var service: ConflictReviewService {
+@MainActor
+@Observable
+final class ResolutionSession {
+  var draft: ResolutionDraft
+  var error: String?
+  private(set) var savedLocally = false
+  private(set) var unavailable = false
+  private(set) var saving = false
+  private var finished = false
+  private var persistenceTask: Task<Void, Never>?
+
+  init(draft: ResolutionDraft = ResolutionDraft()) {
+    self.draft = draft
+  }
+
+  func voyage(_ model: AppModel, _ operation: OutboxOperation) -> LocalVoyage? {
+    model.workspace?.voyages.first { $0.id == operation.voyageId }
+  }
+
+  func persist(_ value: ConflictReview?, model: AppModel, operation: OutboxOperation) {
+    guard !finished, !saving, let value, let account = model.activeAccountId else { return }
+    let previous = persistenceTask
+    previous?.cancel()
+    persistenceTask = Task {
+      await previous?.value
+      guard !Task.isCancelled else { return }
+      do {
+        try await service(model).save(value, accountId: account, operationId: operation.id)
+      } catch { self.error = error.localizedDescription }
+    }
+  }
+
+  private func service(_ model: AppModel) -> ConflictReviewService {
     ConflictReviewService(store: model.store, remote: model.client)
   }
 
-  private func display(_ value: ConflictReview) {
+  private func display(_ value: ConflictReview, model: AppModel) {
     draft = ResolutionDraft(value, photos: model.workspace?.photos(for: value.voyageId) ?? [])
   }
 
-  private func load() async {
-    guard voyage?.serverId != nil, let account = model.activeAccountId else {
+  func load(model: AppModel, operation: OutboxOperation) async {
+    guard voyage(model, operation)?.serverId != nil, let account = model.activeAccountId else {
       error = "No remote voyage is mapped. Export local work or keep it as a new private voyage."
       return
     }
     let access = model.publicAccess
     do {
-      let value = try await service.load(
+      let value = try await service(model).load(
         accountId: account,
         operationId: operation.id,
         online: !model.offline
       )
       guard access == model.publicAccess, !Task.isCancelled else { return }
-      display(value)
+      display(value, model: model)
     } catch {
       guard access == model.publicAccess, !Task.isCancelled else { return }
       if let error = error as? APIError, error.status == 404 {
@@ -339,15 +355,20 @@ struct ConflictResolutionView: View {
     }
   }
 
-  private func save() {
-    guard let value = draft.workingReview, let account = model.activeAccountId else { return }
+  @discardableResult
+  func save(
+    model: AppModel,
+    operation: OutboxOperation,
+    dismiss: @escaping () -> Void
+  ) -> Task<Void, Never>? {
+    guard let value = draft.workingReview, let account = model.activeAccountId else { return nil }
     saving = true
     error = nil
-    Task {
+    return Task {
       defer { saving = false }
       do {
         await persistenceTask?.value
-        switch try await service.apply(
+        switch try await service(model).apply(
           value,
           accountId: account,
           operationId: operation.id,
@@ -358,7 +379,7 @@ struct ConflictResolutionView: View {
           savedLocally = true
           await model.reloadWorkspace()
         case .needsReview(let latest):
-          display(latest)
+          display(latest, model: model)
           error =
             "The website changed again. Your choices were kept. Review the updated version before saving."
         case .resolved:

@@ -257,3 +257,92 @@ extension FeatureRenderingTests {
     XCTAssertNil(model.workspace)
   }
 }
+
+extension FeatureRenderingTests {
+  func testAccountRoutesPreserveOfflineWork() throws {
+    let model = try offlineModel()
+    var state = workspaceWithPhotos(remote: true)
+    let voyage = try XCTUnwrap(state.voyages.first)
+    var operation = OutboxOperation(
+      accountId: state.account.id,
+      generation: state.account.generation,
+      voyageId: voyage.id,
+      kind: .edit(voyage.fields)
+    )
+    operation.state = .conflict
+    state.operations = [operation]
+    model.activeAccountId = state.account.id
+    model.workspace = state
+    let root = RootView(model: model)
+    let routes: [SceneDestination] = [
+      .voyage(try XCTUnwrap(voyage.serverId)), .profile("traveler"), .localVoyage(voyage.id),
+      .voyageSync(voyage.id), .legal("privacy"), .conflict(operation.id), .conflict(UUID()),
+      .downloads, .export, .exportVoyage(voyage.id), .preferences, .help, .ownProfile,
+      .displayName, .signInMethods, .blocked, .deletion, .deletionRecovery,
+    ]
+    for route in routes {
+      render(root.accountDestination(route), model: model)
+    }
+    render(root.environment(\.horizontalSizeClass, .regular), model: model)
+    XCTAssertEqual(model.activeAccountId, state.account.id)
+    XCTAssertEqual(model.workspace?.operations.first?.state, .conflict)
+    XCTAssertEqual(model.workspace?.photos.map(\.id), state.photos.map(\.id))
+  }
+
+  func testOfflineConflictPersistsLatestChoice() async throws {
+    let model = try offlineModel()
+    var state = workspaceWithPhotos(remote: true)
+    let voyage = try XCTUnwrap(state.voyages.first)
+    var operation = OutboxOperation(
+      accountId: state.account.id,
+      generation: state.account.generation,
+      voyageId: voyage.id,
+      kind: .edit(voyage.fields),
+      expectedRevision: "7"
+    )
+    operation.state = .conflict
+    state.operations = [operation]
+    let session = ResolutionSession()
+    await session.load(model: model, operation: operation)
+    XCTAssertTrue(session.error?.contains("No remote voyage") == true)
+    XCTAssertNil(session.save(model: model, operation: operation) { XCTFail() })
+    model.activeAccountId = state.account.id
+    model.workspace = state
+    try await model.store.insert(state)
+    let missing = ResolutionSession()
+    await missing.load(model: model, operation: operation)
+    XCTAssertNotNil(missing.error)
+    XCTAssertFalse(missing.unavailable)
+    let review = ConflictReview(
+      voyageId: voyage.id,
+      generation: state.account.generation,
+      mine: voyage.fields,
+      website: VoyageFields(title: "Website"),
+      revision: "8",
+      published: false,
+      websitePhotos: []
+    )
+    try await model.store.update(accountId: state.account.id) { $0.conflictReviews = [review] }
+    let editor = ResolutionSession()
+    await editor.load(model: model, operation: operation)
+    XCTAssertEqual(editor.draft.workingReview, review)
+    for choice in [FieldResolution.remote, .local] {
+      editor.draft.choices["title"] = choice
+      editor.persist(editor.draft.workingReview, model: model, operation: operation)
+    }
+    let save = try XCTUnwrap(
+      editor.save(model: model, operation: operation) {
+        XCTFail("An offline save should keep the review open")
+      }
+    )
+    XCTAssertTrue(editor.saving)
+    await save.value
+    XCTAssertNil(editor.error)
+    XCTAssertFalse(editor.saving)
+    XCTAssertTrue(editor.savedLocally)
+    let reopened = ResolutionSession()
+    await reopened.load(model: model, operation: operation)
+    XCTAssertEqual(reopened.draft.choices["title"], .local)
+    XCTAssertEqual(model.workspace?.operations.first?.state, .conflict)
+  }
+}
