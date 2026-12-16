@@ -134,3 +134,68 @@ func schedulingRotatesVoyagesAndSkipsBlockedWorkAndUploadsAwaitingWifi() async t
   #expect(saved.operations.first(where: { $0.id == state.operations[4].id })?.state == .waiting)
   #expect(saved.operations.first(where: { $0.id == state.operations[5].id })?.state == .waiting)
 }
+
+@Test
+func publishingWaitsForTheSubmittedOrderButEditsCanProceed() async throws {
+  var state = workspaceWithPhotos(remote: true)
+  let voyage = state.voyages[0]
+  let account = state.account.id
+  var order = OutboxOperation(
+    accountId: account,
+    generation: 0,
+    voyageId: voyage.id,
+    kind: .order(state.photos.map(\.id))
+  )
+  order.request = MutationRequest(method: "PUT", path: "/example")
+  order.state = .submitted
+  state.operations = [order]
+  let store = try CoreDataWorkspaceStore(url: nil)
+  try await store.insert(state)
+  let repo = LocalRepository(store: store)
+  try await repo.editVoyage(
+    accountId: account,
+    voyageId: voyage.id,
+    fields: VoyageFields(title: "New title", description: "Edit")
+  )
+  let id = try await repo.queuePublication(accountId: account, voyageId: voyage.id)
+  let saved = try await store.read(accountId: account)
+  let publication = try #require(saved.operations.first { $0.id == id })
+  #expect(publication.dependencies.contains(order.id))
+  let edit = try #require(
+    saved.operations.first {
+      if case .edit = $0.kind { return true }; return false
+    }
+  )
+  #expect(!edit.dependencies.contains(order.id))
+}
+
+@Test
+func firstPhotoAndPlaceholderStartAtZeroAndAReplacementKeepsItsSourceIdentity() async throws {
+  var state = workspaceWithPhotos()
+  let account = state.account.id
+  let voyage = state.voyages[0]
+  let other = LocalVoyage(ownerId: account, fields: voyage.fields)
+  state.voyages.append(other)
+  var photo = state.photos[0]
+  photo.order = 5
+  state.photos = []
+  let store = try CoreDataWorkspaceStore(url: nil)
+  try await store.insert(state)
+  let repo = LocalRepository(store: store)
+  try await repo.addPhoto(accountId: account, photo: photo)
+  let placeholder = try await repo.beginImport(
+    accountId: account,
+    voyageId: other.id,
+    filename: "first.jpg"
+  )
+  let saved = try await store.read(accountId: account)
+  #expect(saved.photos.count == 2)
+  #expect(saved.photos.allSatisfy { $0.order == 0 })
+  let replacement = try await repo.beginReplacement(
+    accountId: account,
+    photoId: placeholder,
+    filename: "second.jpg"
+  )
+  let updated = try await store.read(accountId: account)
+  #expect(updated.photos.first { $0.id == replacement }?.replacesPhotoId == placeholder)
+}

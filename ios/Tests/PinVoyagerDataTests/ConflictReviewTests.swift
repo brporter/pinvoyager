@@ -155,6 +155,9 @@ func refreshedArrangementsKeepSurvivorsAndAppendNewMembersWithoutResurrectingDel
   )
   operation.state = .conflict
   state.operations = [operation]
+  let local = LocalPhoto(voyageId: voyage.id, filename: "Pending.jpg")
+  state.photos.append(local)
+  state.workingCopies = [VoyageWorkingCopy(voyage: voyage, fields: voyage.fields)]
   let removed = UUID()
   let surviving = state.photos[0].serverId!
   let arrival = UUID()
@@ -186,7 +189,9 @@ func refreshedArrangementsKeepSurvivorsAndAppendNewMembersWithoutResurrectingDel
     operationId: operation.id,
     online: true
   )
-  #expect(refreshed.photoChoice == .arranged([.website(surviving), .website(arrival)]))
+  #expect(
+    refreshed.photoChoice == .arranged([.website(surviving), .website(arrival), .local(local.id)])
+  )
   #expect(refreshed.mine == review.mine)
   var resolution = refreshed
   resolution.choices = ["title": .remote, "description": .remote, "granularity": .remote]
@@ -209,6 +214,8 @@ func refreshedArrangementsKeepSurvivorsAndAppendNewMembersWithoutResurrectingDel
   #expect(result == .resolved)
   let resolved = try await store.read(accountId: state.account.id)
   #expect(resolved.photos(for: voyage.id).compactMap(\.serverId) == [surviving, arrival])
+  #expect(resolved.workingCopies.isEmpty)
+  #expect(resolved.photos(for: voyage.id).last?.id == local.id)
   #expect(resolved.operations.first { $0.id == operation.id }?.state == .canceled)
 }
 
@@ -343,4 +350,44 @@ func staleAndMalformedResolutionsLeaveTheConflictAvailableForReview() async thro
   let saved = try await store.read(accountId: account)
   #expect(saved.operations == [operation])
   #expect(saved.photos(for: voyage.id) == state.photos(for: voyage.id))
+}
+
+@Test
+func repeatedWebsitePhotoMetadataUsesTheLastObservation() async throws {
+  var state = workspaceWithPhotos(remote: true)
+  let voyage = state.voyages[0]
+  let account = state.account.id
+  let id = try #require(state.photos[0].serverId)
+  let snapshot = conflictSnapshot(
+    account: account,
+    voyage: try #require(voyage.serverId),
+    ids: [id, id]
+  )
+  let latest = OwnerPhoto(
+    id: id,
+    width: 400,
+    height: 200,
+    capturedAt: nil,
+    latitude: 30,
+    longitude: 45,
+    variantStatus: .ready
+  )
+  let repeated = OwnerVoyageSnapshot(voyage: snapshot.voyage, photos: [snapshot.photos[0], latest])
+  var op = OutboxOperation(accountId: account, generation: 0, voyageId: voyage.id, kind: .order([]))
+  op.state = .conflict
+  state.operations = [op]
+  let store = try CoreDataWorkspaceStore(url: nil)
+  try await store.insert(state)
+  try await LocalRepository(store: store).resolvePhotoConflict(
+    accountId: account,
+    operationId: op.id,
+    fields: voyage.fields,
+    snapshot: repeated,
+    choice: .website
+  )
+  let saved = try await store.read(accountId: account)
+  let photos = saved.photos(for: voyage.id)
+  #expect(photos.count == 1)
+  #expect(photos.first?.width == 400)
+  #expect(photos.first?.height == 200)
 }

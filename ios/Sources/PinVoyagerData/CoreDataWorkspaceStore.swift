@@ -6,6 +6,7 @@ import PinVoyagerDomain
 public final class CoreDataWorkspaceStore: WorkspaceStore, @unchecked Sendable {
   private let coordinator: NSPersistentStoreCoordinator
   private let context: NSManagedObjectContext
+  private let save: @Sendable (NSManagedObjectContext) throws -> Void
 
   private static let collections = [
     "Account",
@@ -18,7 +19,12 @@ public final class CoreDataWorkspaceStore: WorkspaceStore, @unchecked Sendable {
     "Preferences",
   ]
 
-  public init(url: URL?) throws {
+  public convenience init(url: URL?) throws {
+    try self.init(url: url, save: { try $0.save() })
+  }
+
+  init(url: URL?, save: @escaping @Sendable (NSManagedObjectContext) throws -> Void) throws {
+    self.save = save
     let model = NSManagedObjectModel()
     model.versionIdentifiers = ["PinVoyager.1"]
     model.entities = Self.collections.map { name in
@@ -112,7 +118,7 @@ public final class CoreDataWorkspaceStore: WorkspaceStore, @unchecked Sendable {
         for name in Self.collections {
           for row in try self.rows(name, accountId: accountId) { self.context.delete(row) }
         }
-        try self.context.save()
+        try self.save(self.context)
       } catch {
         self.context.rollback()
         throw error
@@ -136,11 +142,13 @@ public final class CoreDataWorkspaceStore: WorkspaceStore, @unchecked Sendable {
     -> [T]
   {
     try rows(entity, accountId: accountId).map { row in
-      guard let payload = row.value(forKey: "payload") as? Data else {
-        throw WorkspaceError.missing
-      }
-      return try JSONDecoder().decode(type, from: payload)
+      try Self.decodePayload(row.value(forKey: "payload"), as: type)
     }
+  }
+
+  static func decodePayload<T: Decodable>(_ value: Any?, as type: T.Type) throws -> T {
+    guard let payload = value as? Data else { throw WorkspaceError.missing }
+    return try JSONDecoder().decode(type, from: payload)
   }
 
   private struct Preferences: Codable {
@@ -233,7 +241,7 @@ public final class CoreDataWorkspaceStore: WorkspaceStore, @unchecked Sendable {
       ],
       accountId: accountId
     )
-    do { try context.save() } catch {
+    do { try save(context) } catch {
       context.rollback()
       throw error
     }
