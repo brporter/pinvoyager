@@ -59,19 +59,21 @@ final class CameraLocation: NSObject, CameraLocationProviding, CLLocationManager
 
 actor CaptureEngine: PhotoCapturing {
   nonisolated let box: CaptureSessionBox
-  private let output: AVCapturePhotoOutput
+  typealias Shutter = @Sendable (AVCapturePhotoOutput, Bool, StillPhotoDelegate) -> Void
+  private let shutter: Shutter
+  private let output = AVCapturePhotoOutput()
   private let makeInput: @Sendable (AVCaptureDevice.Position) throws -> AVCaptureInput
   private var delegate: StillPhotoDelegate?
   private var position = AVCaptureDevice.Position.back
 
   init(
     box: CaptureSessionBox = CaptureSessionBox(),
-    output: sending AVCapturePhotoOutput = AVCapturePhotoOutput(),
+    shutter: @escaping Shutter = CaptureEngine.takePhoto,
     makeInput: @escaping @Sendable (AVCaptureDevice.Position) throws -> AVCaptureInput =
       CaptureEngine.cameraInput
   ) {
     self.box = box
-    self.output = output
+    self.shutter = shutter
     self.makeInput = makeInput
   }
 
@@ -106,13 +108,17 @@ actor CaptureEngine: PhotoCapturing {
     try configure()
   }
 
-  func capture(flash: Bool) async throws -> Data {
+  static func takePhoto(output: AVCapturePhotoOutput, flash: Bool, delegate: StillPhotoDelegate) {
     let settings = AVCapturePhotoSettings()
     if output.supportedFlashModes.contains(.on) { settings.flashMode = flash ? .on : .off }
-    return try await withCheckedThrowingContinuation { continuation in
+    output.capturePhoto(with: settings, delegate: delegate)
+  }
+
+  func capture(flash: Bool) async throws -> Data {
+    try await withCheckedThrowingContinuation { continuation in
       let delegate = StillPhotoDelegate { result in continuation.resume(with: result) }
       self.delegate = delegate
-      output.capturePhoto(with: settings, delegate: delegate)
+      shutter(output, flash, delegate)
     }
   }
 }

@@ -42,16 +42,6 @@ private final class CaptureProbe: AVCaptureSession {
   override func addOutput(_ output: AVCaptureOutput) { targets.append(output) }
 }
 
-private final class OutputProbe: AVCapturePhotoOutput {
-  override func capturePhoto(
-    with settings: AVCapturePhotoSettings,
-    delegate: any AVCapturePhotoCaptureDelegate
-  ) {
-    guard let delegate = delegate as? StillPhotoDelegate else { return XCTFail("Missing delegate") }
-    delegate.finish(bytes: Data([1, 2]), error: nil)
-  }
-}
-
 @MainActor
 final class CameraAdapterTests: XCTestCase {
   nonisolated private static func metadataInput(
@@ -91,7 +81,10 @@ final class CameraAdapterTests: XCTestCase {
     let probe = CaptureProbe()
     let engine = CaptureEngine(
       box: CaptureSessionBox(session: probe),
-      output: OutputProbe(),
+      shutter: { _, flash, delegate in
+        XCTAssertFalse(flash)
+        delegate.finish(bytes: Data([1, 2]), error: nil)
+      },
       makeInput: Self.metadataInput
     )
     try await engine.configure()
@@ -149,7 +142,10 @@ final class CameraAdapterTests: XCTestCase {
     let probe = CaptureProbe()
     let engine = CaptureEngine(
       box: CaptureSessionBox(session: probe),
-      output: OutputProbe(),
+      shutter: { _, flash, delegate in
+        XCTAssertFalse(flash)
+        delegate.finish(bytes: Data([1, 2]), error: nil)
+      },
       makeInput: Self.metadataInput
     )
     let controller = CameraController(engine: engine, permission: { false })
