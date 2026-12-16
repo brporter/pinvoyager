@@ -304,3 +304,108 @@ extension WorkspaceRefreshTests {
     XCTAssertFalse(app.loadingDiscover)
   }
 }
+
+extension WorkspaceRefreshTests {
+  func testOwnerDownloadStoresOnlyPreviewSizesAndCanBeRemovedWhileOffline() async throws {
+    let state = workspaceWithPhotos(remote: true)
+    let bytes = Data("RIFF1234WEBPstripped".utf8)
+    let voyage = state.voyages[0]
+    let photo = state.photos[0]
+    let manifest = try downloadManifest(
+      account: state.account.id,
+      voyage: XCTUnwrap(voyage.serverId),
+      photo: XCTUnwrap(photo.serverId),
+      bytes: bytes,
+      revision: "7"
+    )
+    let page = HTTPResponse(status: 200, body: manifest)
+    let image = HTTPResponse(
+      status: 200,
+      headers: ["x-pinvoyager-retention": "owner_offline_copy_v1"],
+      body: bytes
+    )
+    let app = try await model(state, replies: [page, image, image, page])
+    app.network = .offline
+    await app.downloadOwnerCopy(voyage.id)
+    XCTAssertNotNil(app.error)
+    app.error = nil
+    app.network = .wifi(constrained: false)
+    await app.downloadOwnerCopy(voyage.id)
+    XCTAssertNil(app.error)
+    XCTAssertTrue(app.downloadingVoyages.isEmpty)
+    let saved = try XCTUnwrap(app.workspace?.photos.first { $0.id == photo.id })
+    let copy = try XCTUnwrap(saved.offlineCopy)
+    XCTAssertEqual(Set(copy.variants.keys), ["thumb", "display"])
+    let vault = try XCTUnwrap(app.vault)
+    for path in copy.variants.values {
+      let data = try await vault.read(path, accountId: state.account.id)
+      XCTAssertEqual(data, bytes)
+    }
+    app.network = .offline
+    await app.removeOwnerCopy(voyage.id)
+    XCTAssertNil(app.error)
+    let remaining = try XCTUnwrap(app.workspace?.photos.first { $0.id == photo.id })
+    XCTAssertNil(remaining.offlineCopy)
+    XCTAssertEqual(remaining.source, photo.source)
+    for path in copy.variants.values {
+      let url = try await vault.url(path, accountId: state.account.id)
+      XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+    }
+  }
+
+  func testDiscardCancelsTransfersBetweenTombstoningAndFileRemoval() async throws {
+    let state = workspaceWithPhotos()
+    let app = try await model(state, replies: [])
+    let store = app.store
+    let vault = try XCTUnwrap(app.vault)
+    let path = try XCTUnwrap(state.photos[0].source?.relativePath)
+    let id = state.account.id
+    try await vault.write(Data([1]), relativePath: path, accountId: id)
+    var canceled = false
+    app.cancelIneligibleTransfers = { account in
+      XCTAssertEqual(account, id)
+      let saved = try? await store.read(accountId: account)
+      XCTAssertEqual(saved?.voyages.first?.deleted, true)
+      let data = try? await vault.read(path, accountId: account)
+      XCTAssertEqual(data, Data([1]))
+      canceled = true
+    }
+    let discard = try XCTUnwrap(app.localDiscard)
+    try await discard.deleteLocalOnly(accountId: id, voyageId: state.voyages[0].id)
+    XCTAssertTrue(canceled)
+    await app.reloadWorkspace()
+    XCTAssertTrue(app.localVoyages.isEmpty)
+    let file = try await vault.url(path, accountId: id)
+    XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+  }
+
+  func testOpenWorkingCopyIsPreservedWhenOwnerMetadataIsRefreshed() async throws {
+    let raw = try fixture("voyage_detail")
+    let remote = try APIJSON.decoder().decode(RemoteVoyage.self, from: raw)
+    var state = Workspace(
+      account: LocalAccount(profile: UserProfile(id: remote.ownerId, displayName: "alice"))
+    )
+    var local = LocalVoyage(
+      ownerId: remote.ownerId,
+      fields: VoyageFields(title: "Local", description: "Before")
+    )
+    local.revision = "6"
+    local.serverId = remote.id
+    state.voyages = [local]
+    let draft = VoyageFields(title: "Draft", description: "In progress")
+    state.workingCopies = [VoyageWorkingCopy(voyage: local, fields: draft)]
+    let app = try await model(
+      state,
+      replies: [
+        HTTPResponse(status: 200, body: raw),
+        HTTPResponse(status: 200, body: try fixture("photo_list")),
+      ]
+    )
+    await app.refreshVoyage(local.id)
+    XCTAssertNil(app.error)
+    XCTAssertEqual(app.workspace?.workingCopies.first?.fields, draft)
+    XCTAssertEqual(app.workspace?.voyages.first?.fields, local.fields)
+    XCTAssertEqual(app.workspace?.voyages.first?.revision, "6")
+    XCTAssertEqual(app.workspace?.photos.count, remote.photos.count)
+  }
+}
