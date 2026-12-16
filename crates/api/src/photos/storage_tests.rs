@@ -459,3 +459,89 @@ fn missing_files_are_optional_but_io_failures_are_preserved() {
         );
     }
 }
+
+/// The log facade can be installed only once. Run its fallback in a fresh
+/// process, before any other test registers a tracing subscriber.
+#[test]
+fn photo_maintenance_records_recovery_details_before_tracing_starts() {
+    let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+        .args([
+            "--exact",
+            "photos::storage::tests::maintenance_log_child",
+            "--nocapture",
+        ])
+        .env("PINVOYAGER_TEST_LOG_CHILD", "1")
+        .output()
+        .expect("isolated logger");
+    let logs = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{logs}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    for field in [
+        "temp=",
+        "destination=",
+        "path=",
+        "completed=true",
+        "due=1",
+        "photo.variant",
+        "photo.bytes",
+    ] {
+        assert!(logs.contains(field), "missing {field} in {logs}");
+    }
+}
+
+#[sqlx::test]
+async fn maintenance_log_child(pool: sqlx::PgPool) {
+    use crate::photos::{
+        ImageFormat, cleanup,
+        decode::testutil::{ScratchDir, asymmetric_image},
+        worker,
+    };
+
+    if std::env::var_os("PINVOYAGER_TEST_LOG_CHILD").is_none() {
+        return;
+    }
+    struct PhotoLog;
+    impl log::Log for PhotoLog {
+        fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+            metadata.target().starts_with("pinvoyager_api::photos")
+                || metadata.target().starts_with("tracing::span")
+        }
+        fn log(&self, record: &log::Record<'_>) {
+            if self.enabled(record.metadata()) {
+                println!("{}", record.args());
+            }
+        }
+        fn flush(&self) {}
+    }
+    log::set_logger(&PhotoLog).expect("fresh process");
+    log::set_max_level(log::LevelFilter::Trace);
+    let dir = ScratchDir::new("logging");
+    let root = dir.path();
+    let source = root.join("photo.jpg");
+    asymmetric_image(32, 24)
+        .save_with_format(&source, image::ImageFormat::Jpeg)
+        .expect("jpeg");
+    let content = ContentHash::of_file(&source).expect("hash");
+    let destination = original_path(root, &content);
+    std::fs::create_dir_all(destination.parent().expect("parent")).expect("shard");
+    copy_across_filesystems(&source, &destination)
+        .await
+        .expect("copy");
+    discard_temp(root).await;
+    worker::derive(root, &content, ImageFormat::Jpeg, 80.0).expect("variants");
+    crate::photos::orphans::sweep(&pool, root)
+        .await
+        .expect("discover");
+    let mut connection = pool.acquire().await.expect("connection");
+    cleanup::schedule(&mut connection, content.as_str())
+        .await
+        .expect("schedule");
+    drop(connection);
+    cleanup::process_scheduled(&pool, root)
+        .await
+        .expect("clean");
+    assert!(!destination.exists());
+}

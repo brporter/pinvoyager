@@ -56,14 +56,20 @@ impl ContentHash {
     /// Hashes a file's contents. CPU-bound on large files — call under
     /// `spawn_blocking`.
     pub fn of_file(path: &Path) -> Result<Self, PhotoError> {
-        let mut file = std::fs::File::open(path).map_err(PhotoError::Storage)?;
+        Self::read_file(path).map_err(PhotoError::Storage)
+    }
+
+    /// Keep the I/O error available to readers that distinguish a missing file
+    /// from other storage failures, such as the owner download manifest.
+    pub(crate) fn read_file(path: &Path) -> std::io::Result<Self> {
+        let mut file = std::fs::File::open(path)?;
 
         // Hash in fixed-size chunks without buffering the entire upload.
         let mut hasher = Sha256::new();
         let mut buffer = vec![0u8; HASH_CHUNK_BYTES];
 
         loop {
-            let read = file.read(&mut buffer).map_err(PhotoError::Storage)?;
+            let read = file.read(&mut buffer)?;
             if read == 0 {
                 break;
             }

@@ -278,3 +278,18 @@ async fn blocked_tree_stops_discovery_and_failed_rechecks_preserve_originals(poo
     assert_eq!(sweep(&pool, root).await.expect("retry").removed, 1);
     assert!(!path.exists());
 }
+
+#[tokio::test]
+async fn a_file_removed_after_enumeration_is_not_a_cleanup_candidate() {
+    let scratch = ScratchDir::new("concurrent-orphan-removal");
+    let path = scratch.path().join("content");
+    let cutoff = SystemTime::now();
+    aged_file(&path, cutoff - Duration::from_secs(1));
+    assert!(is_old_content_file(&path, cutoff).await.expect("old file"));
+    std::fs::remove_file(&path).expect("concurrent removal");
+    assert!(
+        !is_old_content_file(&path, cutoff)
+            .await
+            .expect("no longer present")
+    );
+}

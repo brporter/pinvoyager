@@ -71,6 +71,11 @@ pub(super) async fn sweep_due(pool: &PgPool, root: &Path) -> AppResult<()> {
     if let Err(error) = super::temporary::sweep(root).await {
         tracing::warn!(%error, "stale temporary upload cleanup will be retried");
     }
+    process_scheduled(pool, root).await
+}
+
+/// Process durable records independently of best-effort temporary file removal.
+pub(super) async fn process_scheduled(pool: &PgPool, root: &Path) -> AppResult<()> {
     let records: Vec<(String, f64)> =
         sqlx::query_as("SELECT content_hash, EXTRACT(EPOCH FROM now() - next_attempt_at)::double precision FROM photo_cleanup WHERE next_attempt_at <= now() ORDER BY next_attempt_at, created_at, content_hash LIMIT 1000")
             .fetch_all(pool)

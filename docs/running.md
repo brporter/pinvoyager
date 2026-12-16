@@ -153,11 +153,11 @@ cargo fmt --check
 
 # Backend coverage (requires cargo-llvm-cov and PostgreSQL)
 # Use the same serial execution setting as the coverage check in CI.
-cargo coverage -- --test-threads=1
+python3 dev/rust_coverage.py
 ```
 
-Install the coverage subcommand once with `cargo install cargo-llvm-cov --locked`.
-`cargo coverage` instruments all workspace tests and requires 100% line coverage
+Install the coverage subcommand once with `cargo install cargo-llvm-cov --version 0.9.1 --locked`.
+`python3 dev/rust_coverage.py` instruments all workspace tests and requires 100% source line coverage
 and at least 95% function and region coverage. Start PostgreSQL and set
 `DATABASE_URL` as described under [First run](#first-run) first. See the
 [test reference](testing.md) for coverage scope and test-environment limitations.

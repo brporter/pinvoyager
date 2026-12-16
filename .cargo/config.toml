@@ -1,4 +1,4 @@
 [alias]
 # Requires cargo-llvm-cov and the PostgreSQL setup from docs/running.md.
-# Use stable Rust metrics; branch outcomes are tested directly.
-coverage = "llvm-cov --workspace --fail-uncovered-lines 0 --fail-under-functions 95 --fail-under-regions 95"
+# Run python3 dev/rust_coverage.py for the full gate, including source lines.
+coverage = "llvm-cov --workspace --fail-under-functions 95 --fail-under-regions 95"

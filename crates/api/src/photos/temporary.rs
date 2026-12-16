@@ -95,6 +95,16 @@ pub(crate) async fn sweep(root: &Path) -> AppResult<()> {
     Ok(())
 }
 
+// Only a contended lock means an upload is still active. Other locking
+// failures must be reported to maintenance, never treated as permission to delete.
+fn available_for_cleanup(lock: Result<(), std::fs::TryLockError>) -> io::Result<bool> {
+    match lock {
+        Ok(()) => Ok(true),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(false),
+        Err(std::fs::TryLockError::Error(error)) => Err(error),
+    }
+}
+
 fn sweep_directory(directory: &Path, now: SystemTime) -> io::Result<()> {
     let Some(entries) = if_present(std::fs::read_dir(directory))? else {
         return Ok(());
@@ -112,21 +122,25 @@ fn sweep_directory(directory: &Path, now: SystemTime) -> io::Result<()> {
         {
             continue;
         }
-        let Some(file) = if_present(OpenOptions::new().read(true).write(true).open(&path))? else {
-            continue;
-        };
-        match file.try_lock() {
-            Ok(()) => {}
-            Err(std::fs::TryLockError::WouldBlock) => continue,
-            Err(std::fs::TryLockError::Error(error)) => return Err(error),
-        }
-        if now
-            .duration_since(file.metadata()?.modified()?)
-            .unwrap_or_default()
-            >= STALE_AFTER
-        {
-            remove_if_present(&path)?;
-        }
+        remove_if_abandoned(&path, now)?;
+    }
+    Ok(())
+}
+
+/// A concurrent upload may have finished or been discarded since enumeration.
+fn remove_if_abandoned(path: &Path, now: SystemTime) -> io::Result<()> {
+    let Some(file) = if_present(OpenOptions::new().read(true).write(true).open(path))? else {
+        return Ok(());
+    };
+    if !available_for_cleanup(file.try_lock())? {
+        return Ok(());
+    }
+    if now
+        .duration_since(file.metadata()?.modified()?)
+        .unwrap_or_default()
+        >= STALE_AFTER
+    {
+        remove_if_present(path)?;
     }
     Ok(())
 }

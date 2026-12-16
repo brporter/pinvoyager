@@ -26,7 +26,8 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 RUSTDOCFLAGS='-D warnings' cargo doc --no-deps
 cargo test
-cargo coverage -- --test-threads=1
+python3 -B -m unittest discover -s dev -p 'test_*.py'
+python3 dev/rust_coverage.py
 cargo test --release --test auth_build_mode --test admin_cli
 
 npm --prefix web run format:check
@@ -36,11 +37,23 @@ npm --prefix web run test -- --coverage
 npm --prefix web run build
 ```
 
-`cargo coverage` is the alias in `.cargo/config.toml` and requires
-`cargo-llvm-cov`. CI uses Rust 1.99.1 and cargo-llvm-cov 0.9.1. Use these versions
-for comparable LLVM region counts when testing locally. It requires 100% lines and at least 95% functions and regions. Stable Rust
-does not provide the nightly branch instrumentation; meaningful conditionals
-require tests for both outcomes. Frontend coverage requires 95% statements,
+`python3 dev/rust_coverage.py` runs the Rust gate. Use Rust 1.99.1 and
+`cargo-llvm-cov` 0.9.1 to match CI. The script invokes the `cargo coverage`
+alias for workspace tests and LLVM’s 95% function and region minimums, then
+exports `backend-coverage.lcov`. Every executable source line must have a hit.
+The checker combines all LCOV `DA` records for each file and line number.
+It also rejects an empty report and checks for missing production modules
+that define functions. The checker’s tests live in `dev/test_rust_coverage.py`.
+
+LLVM’s raw summary can show a lower line percentage when the same function
+is compiled for several test binaries or generic types. A unit test and an
+integration test can exercise different lines of the same function. The
+source-line gate counts each location once across all runs and lists every
+uncovered location. The raw summary remains visible for diagnostics.
+Stable Rust lacks nightly branch instrumentation. Test both outcomes of
+meaningful conditionals.
+
+Frontend coverage requires 95% statements,
 branches and functions, and 100% lines across production TypeScript modules. Its
 exclusions cover declarations, tests, fixtures, mocks, and test setup, not
 production features. No production instrumentation exclusion is configured.

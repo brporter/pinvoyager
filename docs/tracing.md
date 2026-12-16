@@ -237,7 +237,7 @@ npm --prefix web run lint
 npm --prefix web run build
 
 DATABASE_URL='postgres://pinvoyager:pinvoyager@localhost:5432/pinvoyager' SQLX_OFFLINE=true cargo test --test image_tracing
-DATABASE_URL='postgres://pinvoyager:pinvoyager@localhost:5432/pinvoyager' SQLX_OFFLINE=true cargo coverage -- --test-threads=1
+DATABASE_URL='postgres://pinvoyager:pinvoyager@localhost:5432/pinvoyager' SQLX_OFFLINE=true python3 dev/rust_coverage.py
 cargo fmt --check
 SQLX_OFFLINE=true cargo clippy --all-targets -- -D warnings
 ```

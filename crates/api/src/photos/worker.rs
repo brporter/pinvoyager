@@ -521,7 +521,12 @@ async fn generate(
 /// Test helper that decodes once, encodes every variant size, and writes all
 /// variants to content-addressed paths. Returns conversion or filesystem errors.
 #[cfg(test)]
-fn derive(root: &Path, hash: &ContentHash, format: ImageFormat, quality: f32) -> AppResult<()> {
+pub(super) fn derive(
+    root: &Path,
+    hash: &ContentHash,
+    format: ImageFormat,
+    quality: f32,
+) -> AppResult<()> {
     write_variants(root, hash, encode(root, hash, format, quality)?)
 }
 

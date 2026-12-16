@@ -62,6 +62,17 @@ pub(super) async fn sweep(pool: &PgPool, root: &Path) -> AppResult<ScanStats> {
     result.map(|()| stats)
 }
 
+/// A normal delete can win the race between reading a directory entry and
+/// checking its age. Such an entry is no longer a cleanup candidate.
+async fn is_old_content_file(path: &Path, cutoff: SystemTime) -> AppResult<bool> {
+    let Some(metadata) =
+        storage::if_present(tokio::fs::symlink_metadata(path).await).map_err(internal)?
+    else {
+        return Ok(false);
+    };
+    Ok(metadata.is_file() && metadata.modified().map_err(internal)? < cutoff)
+}
+
 async fn scan(
     pool: &PgPool,
     root: &Path,
@@ -95,12 +106,7 @@ async fn scan(
                 let Some(hash) = content_hash(root, &path, tree) else {
                     continue;
                 };
-                let Some(metadata) = storage::if_present(tokio::fs::symlink_metadata(&path).await)
-                    .map_err(internal)?
-                else {
-                    continue;
-                };
-                if metadata.is_file() && metadata.modified().map_err(internal)? < cutoff {
+                if is_old_content_file(&path, cutoff).await? {
                     stats.old_paths += 1;
                     candidates.insert(hash);
                     if candidates.len() == BATCH_LIMIT {
