@@ -145,7 +145,7 @@ struct SyncView: View {
   @ViewBuilder
   private func operationRow(_ operation: OutboxOperation, accountId: UUID) -> some View {
     VStack(alignment: .leading, spacing: 8) {
-      Text(operationTitle(operation.kind)).font(.headline)
+      Text(operation.kind.activityTitle).font(.headline)
       Text(operation.state.rawValue.capitalized)
       if let error = operation.lastError {
         Text(error).font(.footnote).foregroundStyle(.secondary)
@@ -178,9 +178,11 @@ struct SyncView: View {
       }
     }.padding(.vertical, 8)
   }
+}
 
-  private func operationTitle(_ kind: OperationKind) -> String {
-    switch kind {
+extension OperationKind {
+  var activityTitle: String {
+    switch self {
     case .create: "Create draft"
     case .edit: "Save voyage details"
     case .upload: "Upload photograph"

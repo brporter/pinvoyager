@@ -52,6 +52,9 @@ final class FeatureRenderingTests: XCTestCase {
     render(AccountView(), model: model)
     render(SignInView(), model: model)
     render(HelpView(), model: model)
+    render(ProfileView(identifier: "traveler"), model: model)
+    render(ReportView(target: "voyage", subject: "Winter"), model: model)
+    render(DeletionRecoveryView(), model: model)
     render(RemoteVoyageView(id: UUID()), model: model)
     XCTAssertNil(model.workspace)
     XCTAssertNil(model.activeAccountId)
@@ -86,6 +89,10 @@ final class FeatureRenderingTests: XCTestCase {
     render(LocalVoyageView(id: voyage.id), model: model)
     render(VoyageEditor(voyage: voyage), model: model)
     render(ManagePhotosView(voyage: voyage), model: model)
+    let photo = try XCTUnwrap(state.photos.first)
+    render(PhotoRecoveryView(photo: photo), model: model)
+    render(OwnerGallery(voyageId: voyage.id, selectedId: photo.id), model: model)
+    render(PhotoImportView(voyage: voyage), model: model)
     render(SyncView(), model: model)
     render(SyncView(voyageId: voyage.id), model: model)
     render(PublicationReview(voyageId: voyage.id), model: model)
@@ -93,5 +100,37 @@ final class FeatureRenderingTests: XCTestCase {
     XCTAssertEqual(model.workspace?.voyages.first?.fields, voyage.fields)
     XCTAssertEqual(model.workspace?.photos.map(\.id), state.photos.map(\.id))
     XCTAssertTrue(model.workspace?.operations.isEmpty == true)
+  }
+}
+
+extension FeatureRenderingTests {
+  func testPendingOperationLabelsDoNotExposePayloads() {
+    let id = UUID()
+    let fields = VoyageFields(title: "Sensitive", description: "Another private value")
+    let titles: [(OperationKind, String)] = [
+      (.create(fields), "Create draft"),
+      (.edit(fields), "Save voyage details"),
+      (.upload(photoId: id, publicConsent: true), "Upload photograph"),
+      (.order([id]), "Save photo order"),
+      (.removePhoto(photoId: id, uploadKey: UUID()), "Remove photograph"),
+      (.deleteVoyage, "Delete voyage"),
+      (.unpublish, "Make voyage private"),
+      (.publish(intentId: id), "Request publication"),
+      (.cancelPublication(intentId: id), "Cancel publication"),
+      (.block(userId: id, blocked: true), "Update blocked traveler"),
+      (.report(target: "private", reason: "privacy", details: "sensitive"), "Send report"),
+    ]
+    for (kind, title) in titles {
+      XCTAssertEqual(kind.activityTitle, title)
+    }
+  }
+
+  func testDeletionProgressDistinguishesPreparationFromCompletion() {
+    XCTAssertTrue(AccountDeletionStatus.preparing.message.contains("not been confirmed"))
+    XCTAssertTrue(AccountDeletionStatus.prepared.message.contains("remains active"))
+    XCTAssertTrue(AccountDeletionStatus.confirming.message.contains("Checking"))
+    XCTAssertTrue(AccountDeletionStatus.deleting.message.contains("cleanup continues"))
+    XCTAssertEqual(AccountDeletionStatus.complete.message, "Account deletion is complete.")
+    XCTAssertTrue(AccountDeletionStatus.expired.message.contains("Authenticate again"))
   }
 }
