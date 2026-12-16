@@ -468,3 +468,36 @@ extension FeatureRenderingTests {
     render(fallback, model: model)
   }
 }
+
+extension FeatureRenderingTests {
+  func testStartupFailureOffersRecoveryWithoutReopeningTheStore() async throws {
+    let model = try offlineModel()
+    let bootstrap = AppBootstrap(makeStore: { _ in throw CocoaError(.fileReadCorruptFile) })
+    render(StartupView(bootstrap: bootstrap), model: model)
+    await bootstrap.start()
+    let failure = try XCTUnwrap(bootstrap.error)
+    render(StartupView(bootstrap: bootstrap), model: model)
+    XCTAssertNil(bootstrap.model)
+    XCTAssertEqual(bootstrap.error, failure)
+  }
+
+  func testProviderChoicesWaitForUserAction() throws {
+    let model = try offlineModel()
+    model.network = .wifi(constrained: false)
+    model.capabilityChecked = true
+    render(SignInView(), model: model)
+    model.capabilities = try APIJSON.decoder().decode(
+      ClientCapabilities.self,
+      from: fixture("native_capabilities")
+    )
+    render(SignInView(linking: true), model: model)
+    for provider in ["apple", "google", "microsoft"] {
+      render(
+        ProviderSignInButton(provider: provider) { XCTFail("Unexpected sign-in") },
+        model: model
+      )
+    }
+    XCTAssertNil(model.activeAccountId)
+    XCTAssertNil(model.workspace)
+  }
+}
