@@ -160,3 +160,39 @@ final class SystemAdapterTests: XCTestCase {
     await fulfillment(of: [done], timeout: 3)
   }
 }
+
+extension SystemAdapterTests {
+  func testTransferHeadersKeepOneValueForEquivalentTextKeys() {
+    let headers = TransferDelegate.responseHeaders([1: "numeric", "1": "text", "Retry-After": 5])
+    XCTAssertEqual(headers.count, 2)
+    XCTAssertEqual(headers["Retry-After"], "5")
+    XCTAssertTrue(["numeric", "text"].contains(headers["1"] ?? ""))
+  }
+
+  func testEnvironmentUsesDefaultOriginsAndRestoresSelectedAccount() throws {
+    let suite = "com.pinvoyager.tests.\(UUID())"
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let account = UUID()
+    defaults.set(account.uuidString, forKey: "activeAccountId")
+    let environment = try AppEnvironment.system(
+      testing: true,
+      bundle: Bundle(for: XCTestCase.self),
+      defaults: defaults
+    )
+    XCTAssertEqual(environment.activeAccountId, account)
+    XCTAssertEqual(environment.apiURL.absoluteString, "https://pinvoyager.com")
+    XCTAssertEqual(environment.webURL, environment.apiURL)
+  }
+}
+
+extension SystemAdapterTests {
+  @MainActor
+  func testForegroundSyncNotificationPresentation() async {
+    let delegate = AppDelegate()
+    let options: UNNotificationPresentationOptions = await withCheckedContinuation { continuation in
+      PresentNotification(delegate) { continuation.resume(returning: $0) }
+    }
+    XCTAssertEqual(options, [.banner, .list, .sound])
+  }
+}

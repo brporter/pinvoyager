@@ -10,13 +10,29 @@ struct MyVoyagesView: View {
   private var router
 
   @State
-  private var search = ""
+  private var selection = VoyageListSelection()
 
-  @State
-  private var filter = "All"
+  var body: VoyageList {
+    VoyageList(model: model, router: router, selection: selection)
+  }
+}
 
-  @State
-  private var deleting: LocalVoyage?
+@Observable
+final class VoyageListSelection {
+  var search = ""
+  var filter = "All"
+  var deleting: LocalVoyage?
+
+  func confirm(_ voyage: LocalVoyage) -> () -> Void {
+    { self.deleting = voyage }
+  }
+}
+
+struct VoyageList: View {
+  let model: AppModel
+  let router: SceneRouter
+  @Bindable
+  var selection: VoyageListSelection
 
   var body: some View {
     Group {
@@ -26,24 +42,24 @@ struct MyVoyagesView: View {
         } description: {
           Text("Your drafts and photographs stay with your account.")
         } actions: {
-          Button("Sign in") { router.showingSignIn = true }.buttonStyle(.borderedProminent)
+          Button("Sign in", action: signIn).buttonStyle(.borderedProminent)
         }
       } else {
         List {
-          Picker("Visibility", selection: $filter) {
-            ForEach(["All", "Drafts", "Public"], id: \.self) { Text($0) }
+          Picker("Visibility", selection: $selection.filter) {
+            visibilityOptions
           }.pickerStyle(.segmented)
           if model.workspace?.scratch != nil {
-            Button("Continue unfinished draft") { router.showingCreation = true }
+            Button("Continue unfinished draft", action: continueDraft)
           }
           if voyages.isEmpty {
             ContentUnavailableView {
               Label(
-                search.isEmpty ? "No saved voyages" : "No matching saved voyages",
+                selection.search.isEmpty ? "No saved voyages" : "No matching saved voyages",
                 systemImage: "suitcase"
               )
             } actions: {
-              Button("Create a voyage") { router.showingCreation = true }
+              Button("Create a voyage", action: create)
             }
           }
           if let workspace = model.workspace {
@@ -53,16 +69,8 @@ struct MyVoyagesView: View {
                 ForEach(deletions) { voyage in
                   VStack(alignment: .leading) {
                     Text(voyage.fields.title)
-                    Button("Undo deletion") {
-                      Task {
-                        await model.perform {
-                          try await model.repository.undoVoyageDeletion(
-                            accountId: workspace.account.id,
-                            voyageId: voyage.id
-                          )
-                        }
-                      }
-                    }.accessibilityIdentifier("voyage.undo.\(voyage.id)")
+                    Button("Undo deletion", action: undo(voyage.id, account: workspace.account.id))
+                      .accessibilityIdentifier("voyage.undo.\(voyage.id)")
                   }
                 }
               }
@@ -78,61 +86,92 @@ struct MyVoyagesView: View {
                 }.font(.caption)
                 Text(voyage.updatedAt, style: .date).font(.caption).foregroundStyle(.secondary)
               }.padding(.vertical, 8)
-            }.swipeActions { Button("Delete", role: .destructive) { deleting = voyage } }
+            }.swipeActions {
+              Button("Delete", role: .destructive, action: selection.confirm(voyage))
+            }
           }
         }
-        .searchable(text: $search, prompt: "Search saved voyages")
-        .refreshable { await model.refreshOwnerList() }
+        .searchable(text: $selection.search, prompt: "Search saved voyages")
+        .refreshable(action: model.refreshOwnerList)
       }
     }
     .navigationTitle("My Voyages")
     .toolbar {
-      Button("Create a voyage", systemImage: "plus") {
-        router.requestCreation(hasWorkspace: model.workspace != nil)
-      }
+      Button("Create a voyage", systemImage: "plus", action: create)
     }
     .confirmationDialog(
-      "Delete \(deleting?.fields.title ?? "voyage") and its photos?",
-      isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
+      "Delete \(selection.deleting?.fields.title ?? "voyage") and its photos?",
+      isPresented: confirmingDeletion,
       titleVisibility: .visible
     ) {
-      Button(
-        deletingIsLocalOnly ? "Delete from this iPhone" : "Delete voyage and its photos",
-        role: .destructive
-      ) {
-        if let deleting, let account = model.activeAccountId {
-          let action = VoyageDeletion(voyage: deleting, workspace: model.workspace)
-          Task { await action.perform(account: account, model: model) }
-        }
-        deleting = nil
-      }
+      Button(deletionTitle, role: .destructive, action: delete)
     } message: {
-      if deletingIsLocalOnly {
-        Text(
-          "This removes \(model.workspace?.photos(for: deleting?.id ?? UUID()).filter { $0.serverId == nil }.count ?? 0) unsynced photos and their local files after stopping queued uploads."
-        )
-      } else {
-        Text(
-          "Website deletion remains pending until the server confirms it. Sources are kept while upload or deletion outcomes are uncertain."
-        )
+      Text(deletionMessage)
+    }
+    .task(refresh)
+  }
+
+  var visibilityOptions: ForEach<[String], String, Text> {
+    ForEach(["All", "Drafts", "Public"], id: \.self) { Text($0) }
+  }
+
+  func refresh() async {
+    if !AppBootstrap.isUITesting { await model.refreshOwnerList() }
+  }
+
+  func signIn() { router.showingSignIn = true }
+  func continueDraft() { router.showingCreation = true }
+  func create() { router.requestCreation(hasWorkspace: model.workspace != nil) }
+
+  func undo(_ id: UUID, account: UUID) -> () -> Void {
+    {
+      Task {
+        await model.perform {
+          try await model.repository.undoVoyageDeletion(accountId: account, voyageId: id)
+        }
       }
     }
-    .task { if !AppBootstrap.isUITesting { await model.refreshOwnerList() } }
   }
 
-  private var deletingIsLocalOnly: Bool {
-    guard let deleting else { return false }
-    return VoyageDeletion(voyage: deleting, workspace: model.workspace).localOnly
+  var confirmingDeletion: Binding<Bool> {
+    Binding(get: { selection.deleting != nil }, set: { if !$0 { selection.deleting = nil } })
   }
 
-  private var voyages: [LocalVoyage] {
+  var deletion: VoyageDeletion? {
+    selection.deleting.map { VoyageDeletion(voyage: $0, workspace: model.workspace) }
+  }
+
+  var deletionTitle: String {
+    deletion?.localOnly == true ? "Delete from this iPhone" : "Delete voyage and its photos"
+  }
+
+  var deletionMessage: String {
+    if let deletion, deletion.localOnly, let workspace = model.workspace {
+      let count = workspace.photos(for: deletion.id).filter { $0.serverId == nil }.count
+      return
+        "This removes \(count) unsynced photos and their local files after stopping queued uploads."
+    }
+    return
+      "Website deletion remains pending until the server confirms it. Sources are kept while upload or deletion outcomes are uncertain."
+  }
+
+  func delete() {
+    if let deletion, let account = model.activeAccountId {
+      Task { await deletion.perform(account: account, model: model) }
+    }
+    selection.deleting = nil
+  }
+
+  var voyages: [LocalVoyage] {
     model.localVoyages.filter { voyage in
-      (search.isEmpty || voyage.fields.title.localizedCaseInsensitiveContains(search))
-        && (filter == "All" || (filter == "Public") == voyage.confirmedPublished)
+      (selection.search.isEmpty
+        || voyage.fields.title.localizedCaseInsensitiveContains(selection.search))
+        && (selection.filter == "All"
+          || (selection.filter == "Public") == voyage.confirmedPublished)
     }
   }
 
-  private func status(_ voyage: LocalVoyage) -> String {
+  func status(_ voyage: LocalVoyage) -> String {
     if model.workspace?.operations.contains(where: {
       $0.voyageId == voyage.id && ![.applied, .canceled].contains($0.state)
     }) == true {

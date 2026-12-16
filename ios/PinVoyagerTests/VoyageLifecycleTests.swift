@@ -64,7 +64,7 @@ final class VoyageLifecycleTests: XCTestCase {
     let window = try present(gallery, app: app)
     defer { close(window) }
     try await awaitFeature { visible == id }
-    navigation.showingInformation = true
+    navigation.showInformation()
     try await awaitFeature { details == id }
     XCTAssertNil(reported)
     XCTAssertEqual(navigation.selectedId, id)
@@ -90,13 +90,13 @@ final class VoyageLifecycleTests: XCTestCase {
     )
     let window = try present(gallery, app: app)
     defer { close(window) }
-    navigation.showingInformation = true
+    navigation.showInformation()
     try await awaitFeature { self.presentedSheet(in: window.rootViewController) != nil }
     XCTAssertNil(selectedMapPhoto)
     try await awaitFeature {
       self.presentedSheet(in: window.rootViewController)?.isBeingPresented == false
     }
-    navigation.showingInformation = false
+    navigation.hideInformation()
     try await awaitFeature { self.presentedSheet(in: window.rootViewController) == nil }
     state.photos[0].deleted = true
     app.workspace = state
@@ -142,7 +142,7 @@ final class VoyageLifecycleTests: XCTestCase {
     let window = try present(VoyageEditor(voyage: voyage, draft: draft), app: app, router: router)
     defer { close(window) }
     try await awaitFeature { router.beforeNavigation != nil }
-    draft.showingPrecision = true
+    draft.showPrecision()
     try await awaitFeature { self.presentedSheet(in: window.rootViewController) != nil }
     XCTAssertEqual(draft.fields.granularity, voyage.fields.granularity)
     XCTAssertEqual(app.workspace?.photos[1].coordinate, coordinate)
@@ -310,5 +310,110 @@ extension VoyageLifecycleTests {
     XCTAssertEqual(navigation.selectedId, photo.id)
     XCTAssertTrue(app.downloadingPhotos.isEmpty)
     XCTAssertNil(app.error)
+  }
+}
+
+extension VoyageLifecycleTests {
+  func testOwnerManagementRecoveryAndPublicationPresentWithoutMutatingTheVoyage() async throws {
+    let state = workspaceWithPhotos(remote: true)
+    let app = try await makeSettingsApp(state)
+    let id = state.voyages[0].id
+    let actions = VoyageOwnerActions()
+    let window = try hostFeature(
+      LocalVoyageView(id: id, actions: actions),
+      app: app,
+      router: SceneRouter()
+    )
+    defer { close(window) }
+    actions.managePhotos()
+    try await awaitFeature {
+      self.presentedSheet(in: window.rootViewController)?.isBeingPresented == false
+    }
+    XCTAssertTrue(actions.managing)
+    actions.managing = false
+    try await awaitFeature { self.presentedSheet(in: window.rootViewController) == nil }
+    actions.recover(state.photos[0])()
+    try await awaitFeature {
+      self.presentedSheet(in: window.rootViewController)?.isBeingPresented == false
+    }
+    XCTAssertEqual(actions.recovering?.id, state.photos[0].id)
+    actions.recovering = nil
+    try await awaitFeature { self.presentedSheet(in: window.rootViewController) == nil }
+    actions.reviewPublication()
+    try await awaitFeature {
+      self.presentedSheet(in: window.rootViewController)?.isBeingPresented == false
+    }
+    XCTAssertTrue(actions.publication)
+    XCTAssertTrue(app.workspace?.publicationIntents.isEmpty == true)
+    XCTAssertTrue(app.workspace?.operations.isEmpty == true)
+    XCTAssertEqual(app.workspace?.photos(for: id), state.photos)
+  }
+
+  func testManagerKeepsUncommittedMovesWhenNewPhotosArriveAndOpensImport() async throws {
+    var state = workspaceWithPhotos(remote: true)
+    let voyage = state.voyages[0]
+    let incoming = state.photos.removeLast()
+    let app = try await makeSettingsApp(state)
+    let management = PhotoManagement()
+    let window = try present(ManagePhotosView(voyage: voyage, management: management), app: app)
+    defer { close(window) }
+    try await awaitFeature { management.arrangement.ids == state.photos.map(\.id) }
+    management.reorder()
+    management.move(state.photos[1].id, by: -1)()
+    state.photos.append(incoming)
+    app.workspace = state
+    try await awaitFeature { management.arrangement.ids.count == 3 }
+    XCTAssertEqual(
+      management.arrangement.ids,
+      [state.photos[1].id, state.photos[0].id, incoming.id]
+    )
+    PhotoManagementActions(management: management, voyage: voyage, model: app).cancelOrder()
+    management.addPhotos()
+    try await awaitFeature { self.presentedSheet(in: window.rootViewController) != nil }
+    XCTAssertEqual(management.arrangement.ids, state.photos.map(\.id))
+    XCTAssertTrue(app.workspace?.operations.isEmpty == true)
+  }
+
+  func testOpeningCameraWithPermissionDeniedKeepsTheImportIntact() async throws {
+    let state = workspaceWithPhotos()
+    let app = try await makeSettingsApp(state)
+    let camera = CameraController(permission: { _ in false })
+    app.makeCamera = { camera }
+    let batch = VoyagePhotoImport()
+    let window = try present(PhotoImportView(voyage: state.voyages[0], batch: batch), app: app)
+    defer { close(window) }
+    batch.takePhoto()
+    try await awaitFeature { camera.error != nil }
+    XCTAssertEqual(camera.error, CameraError.permission.localizedDescription)
+    XCTAssertNil(batch.presentation)
+    XCTAssertEqual(app.workspace?.photos, state.photos)
+  }
+
+  func testStoppingDuringPreparationKeepsTheCurrentFailureVisibleForRecovery() async throws {
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let state = workspaceWithPhotos()
+    let app = try await makeSettingsApp(state, vault: FileVault(root: root))
+    let batch = VoyagePhotoImport()
+    let voyage = state.voyages[0]
+    let gate = AsyncStream<Void>.makeStream()
+    let source = PickerPhotoSource(filename: "unavailable.jpg") {
+      for await _ in gate.stream { break }
+      return nil
+    }
+    let task = Task { await batch.importSelection([source], voyage: voyage, model: app) }
+    try await awaitFeature { batch.presentation?.progress.isEmpty == false }
+    let window = try present(PhotoImportView(voyage: voyage, batch: batch), app: app)
+    defer { close(window) }
+    XCTAssertEqual(batch.presentation?.preparing, true)
+    batch.stop()
+    gate.continuation.finish()
+    let accepted = await task.value
+    XCTAssertTrue(accepted)
+    try await awaitFeature { batch.presentation?.failures.count == 1 }
+    window.layoutIfNeeded()
+    XCTAssertEqual(batch.presentation?.preparing, false)
+    XCTAssertEqual(app.workspace?.photos(for: voyage.id).last?.transfer, .needsSource)
+    XCTAssertEqual(app.workspace?.photos(for: voyage.id).last?.filename, "unavailable.jpg")
   }
 }

@@ -437,3 +437,239 @@ extension AccountViewTests {
     XCTAssertNil(app.error)
   }
 }
+
+private struct PreparingAccountTransport: HTTPTransport {
+  func send(_ request: URLRequest) async throws -> HTTPResponse {
+    guard request.url?.path == "/api/me/deletion-requests",
+      let id = request.value(forHTTPHeaderField: "Idempotency-Key")
+    else { throw URLError(.badURL) }
+    return response(
+      200,
+      "{\"id\":\"\(id)\",\"status\":\"prepared\",\"expires_at\":\"2036-09-01T00:00:00Z\"}"
+    )
+  }
+}
+
+extension AccountViewTests {
+  func testSignInActionCapturesAccountWhenPressedAndDismissesAfterAcceptance() async throws {
+    let app = try await makeSettingsApp(unlockedWorkspace())
+    let data = try Data(
+      contentsOf: Fixtures.directory("api").appendingPathComponent("native_session_exchange.json")
+    )
+    let session = try APIJSON.decoder().decode(SessionExchange.self, from: data)
+    let attempt = try authenticationAttempt(app, reply: HTTPResponse(status: 200, body: data))
+    var accepted = [UUID?]()
+    let action = AccountAuthentication.signInAction(
+      provider: "google",
+      linking: false,
+      model: app,
+      window: WindowContext(),
+      presentation: .constant(attempt.presentation)
+    ) {
+      accepted.append(app.activeAccountId)
+    }
+    app.workspace = nil
+    app.activeAccountId = nil
+    action()
+    try await awaitFeature { !accepted.isEmpty }
+    XCTAssertEqual(accepted, [session.user.id])
+    XCTAssertEqual(app.workspace?.account.id, session.user.id)
+    XCTAssertFalse(attempt.presentation.busy)
+    XCTAssertNil(attempt.presentation.error)
+  }
+
+  func testDeletionActionRequiresAnAccountAndUpdatesRecoveryBeforeConfirmation() async throws {
+    let state = unlockedWorkspace()
+    let account = state.account.id
+    let credentials = TestCredentials()
+    let store = try CoreDataWorkspaceStore(url: nil)
+    try await store.insert(state)
+    await credentials.save(SessionCredential(accountId: account, token: "fixture"))
+    let app = AppModel(
+      store: store,
+      client: APIClient(
+        origin: try testOrigin(),
+        transport: PreparingAccountTransport(),
+        credentials: credentials
+      ),
+      credentials: credentials,
+      deletionRecovery: MemoryDeletionRecovery(),
+      devicePreferences: SettingsPreferences()
+    )
+    let reply = response(
+      200,
+      "{\"proof_token\":\"proof\",\"account_id\":\"\(account)\",\"purpose\":\"account_deletion\",\"provider\":\"google\",\"expires_at\":\"2036-11-01T00:00:00Z\"}"
+    )
+    let attempt = try authenticationAttempt(app, reply: reply)
+    let deletion = DeletionPreparation()
+    let verify = AccountAuthentication.deletionAction(
+      provider: "google",
+      model: app,
+      window: WindowContext(),
+      presentation: .constant(attempt.presentation),
+      deletion: deletion
+    )
+    verify()
+    XCTAssertFalse(attempt.presentation.busy)
+    XCTAssertNil(deletion.record)
+    app.workspace = state
+    app.activeAccountId = account
+    verify()
+    try await awaitFeature { !app.pendingDeletions.isEmpty }
+    let prepared = try XCTUnwrap(deletion.record)
+    XCTAssertEqual(prepared.status, .prepared)
+    XCTAssertNil(prepared.proofToken)
+    XCTAssertEqual(app.pendingDeletions, [prepared])
+    XCTAssertTrue(app.signedIn)
+    XCTAssertNil(app.error)
+  }
+
+  func testReviewSignOutDialogWithScheduledPublicationKeepsAccountOpen() async throws {
+    var state = workspaceWithPhotos(remote: true)
+    var intent = try PublicationIntent.review(
+      voyage: state.voyages[0],
+      photos: state.photos,
+      at: Date()
+    )
+    intent.status = .processing
+    intent.serverId = UUID()
+    state.publicationIntents = [intent]
+    let app = try await makeSettingsApp(state)
+    app.network = .wifi(constrained: false)
+    let departure = SignOutPresentation()
+    let buttons = FeatureButtons()
+    let window = try hostFeature(
+      AccountView(departure: departure).buttonStyle(FeatureButtons.Style(buttons: buttons)).frame(
+        height: 1700
+      ),
+      app: app,
+      router: SceneRouter()
+    )
+    defer { window.isHidden = true }
+    try await buttons.pressLast(role: .destructive)
+    try await awaitFeature { departure.confirming }
+    window.layoutIfNeeded()
+    departure.confirming = false
+    let stored = try await app.store.read(accountId: state.account.id)
+    XCTAssertEqual(stored.publicationIntents.first?.status, .processing)
+    XCTAssertTrue(app.signedIn)
+    XCTAssertFalse(departure.signingOut)
+  }
+
+  func testSignOutActionLocksDraftsWithoutPurging() async throws {
+    let state = workspaceWithPhotos()
+    let app = try await makeSettingsApp(state)
+    let departure = SignOutPresentation()
+    let keep = departure.action(.keepDrafts, model: app)
+    keep()
+    try await awaitFeature { !departure.signingOut }
+    XCTAssertNil(app.activeAccountId)
+    let saved = try await app.store.read(accountId: state.account.id)
+    XCTAssertEqual(saved.account.access, .locked)
+    XCTAssertEqual(saved.photos.count, state.photos.count)
+  }
+
+  func testUnblockButtonSchedulesExactlyOneChange() async throws {
+    var state = unlockedWorkspace()
+    let id = UUID()
+    state.blockedAccounts = [id]
+    let app = try await makeSettingsApp(state)
+    app.network = .wifi(constrained: false)
+    let buttons = FeatureButtons()
+    let window = try hostFeature(
+      BlockedAccountsView().buttonStyle(FeatureButtons.Style(buttons: buttons)),
+      app: app,
+      router: SceneRouter()
+    )
+    defer { window.isHidden = true }
+    try await buttons.pressLast()
+    try await awaitFeature { app.workspace?.operations.count == 1 }
+    XCTAssertEqual(app.workspace?.operations.first?.kind, .block(userId: id, blocked: false))
+    XCTAssertTrue(app.publicAccess.blocked.contains(id))
+  }
+
+  func testRecoveryActionsRefreshThenRemoveExpiredRequest() async throws {
+    let state = unlockedWorkspace()
+    let app = try await makeSettingsApp(state, replies: [response(200, #"{"status":"expired"}"#)])
+    let record = PendingAccountDeletion(
+      id: UUID(),
+      accountId: state.account.id,
+      statusCapability: "test",
+      proofToken: nil,
+      appleProofToken: nil,
+      status: .prepared,
+      expiresAt: Date().addingTimeInterval(600)
+    )
+    try await app.accountDeletion.recovery.save(record)
+    await app.reloadDeletionRecovery()
+    app.network = .wifi(constrained: false)
+    let buttons = FeatureButtons()
+    let window = try hostFeature(
+      DeletionRecoveryView().buttonStyle(FeatureButtons.Style(buttons: buttons)),
+      app: app,
+      router: SceneRouter()
+    )
+    defer { window.isHidden = true }
+    try await buttons.pressLast()
+    try await awaitFeature { app.pendingDeletions.first?.status == .expired }
+    try await buttons.pressLast(role: .destructive)
+    try await awaitFeature { app.pendingDeletions.isEmpty }
+    XCTAssertTrue(app.signedIn)
+    XCTAssertNil(app.error)
+  }
+}
+
+extension AccountViewTests {
+  func testDisplayNameSaveButtonReloadsVerifiedProfile() async throws {
+    let state = unlockedWorkspace()
+    let account = state.account.id
+    let app = try await makeSettingsApp(
+      state,
+      replies: [
+        response(204, ""),
+        response(
+          200,
+          "{\"user\":{\"id\":\"\(account)\",\"display_name\":\"alice\",\"is_site_admin\":true},\"identities\":[]}"
+        ),
+      ]
+    )
+    app.network = .wifi(constrained: false)
+    let buttons = FeatureButtons()
+    let window = try hostFeature(
+      DisplayNameView().buttonStyle(FeatureButtons.Style(buttons: buttons)),
+      app: app,
+      router: SceneRouter()
+    )
+    defer { window.isHidden = true }
+    try await buttons.pressLast()
+    try await awaitFeature { app.workspace?.account.profile.isSiteAdmin == true }
+    XCTAssertEqual(app.workspace?.account.profile.displayName, "alice")
+    XCTAssertNil(app.error)
+  }
+
+  func testLinkMethodSheetRechecksAvailabilityWithoutChangingIdentities() async throws {
+    let app = try await makeSettingsApp(unlockedWorkspace(), replies: [response(404, "{}")])
+    let data = try Data(
+      contentsOf: Fixtures.directory("api").appendingPathComponent("native_capabilities.json")
+    )
+    app.capabilities = try APIJSON.decoder().decode(ClientCapabilities.self, from: data)
+    app.network = .wifi(constrained: false)
+    let buttons = FeatureButtons()
+    let window = try hostFeature(
+      SignInMethodsView().buttonStyle(FeatureButtons.Style(buttons: buttons)),
+      app: app,
+      router: SceneRouter()
+    )
+    defer { window.isHidden = true }
+    let root = try XCTUnwrap(window.rootViewController)
+    try await buttons.pressLast()
+    try await awaitFeature {
+      app.capabilityChecked && root.presentedViewController?.isBeingPresented == false
+    }
+    XCTAssertNil(app.capabilities)
+    XCTAssertTrue(app.identities.isEmpty)
+    XCTAssertTrue(app.signedIn)
+    root.dismiss(animated: false)
+    try await awaitFeature { root.presentedViewController == nil }
+  }
+}

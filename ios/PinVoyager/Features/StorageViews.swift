@@ -226,9 +226,6 @@ struct ExportVoyageView: View {
     _export = State(initialValue: export)
   }
 
-  @State
-  private var exporting = false
-
   var body: some View {
     Form {
       if let preview = export.preview {
@@ -258,12 +255,14 @@ struct ExportVoyageView: View {
       if export.preparing { ProgressView("Preparing export") }
       if let export = export.archive {
         ShareLink("Export local work", item: export)
-        Button("Save export to Files") { exporting = true }
+        Button("Save export to Files") { self.export.savingToFiles = true }
       }
     }.navigationTitle("Export voyage")
       .task { await export.load(model: model, voyageId: voyageId) }
-      .sheet(isPresented: $exporting) {
-        if let export = export.archive { ExportFilesPicker(url: export) { _ in exporting = false } }
+      .sheet(isPresented: $export.savingToFiles) {
+        if let archive = export.archive {
+          ExportFilesPicker(url: archive) { _ in export.savingToFiles = false }
+        }
       }
   }
 }
@@ -271,6 +270,7 @@ struct ExportVoyageView: View {
 @MainActor
 @Observable
 final class VoyageExport {
+  var savingToFiles = false
   private(set) var preview: FileVault.ExportPreview?
   private(set) var archive: URL?
   private(set) var preparing = false

@@ -27,23 +27,7 @@ struct VoyageMapView: View {
       GeometryReader { geometry in
         Map(position: $position, interactionModes: [.pan, .zoom]) {
           ForEach(MapGeometry.cluster(pins, zoom: zoom)) { cluster in
-            if let precision = cluster.coordinate.precisionM {
-              MapCircle(center: cluster.coordinate.mapCoordinate, radius: sqrt(2) * precision)
-                .foregroundStyle(Design.pin.opacity(0.15))
-            }
-            Annotation("Photographs", coordinate: cluster.coordinate.mapCoordinate) {
-              Button {
-                select(cluster.members)
-              } label: {
-                Label("\(cluster.members.count)", systemImage: "mappin.circle.fill").padding(10)
-                  .background(
-                    selectedPhotoId.map { cluster.members.contains($0) } == true
-                      ? Color.accentColor : Design.pin,
-                    in: Capsule()
-                  ).foregroundStyle(.white)
-              }.accessibilityLabel("View \(cluster.members.count) photographs at this location")
-                .frame(minWidth: 44, minHeight: 44)
-            }
+            annotation(for: cluster)
           }
         }
         .mapStyle(.standard(elevation: .flat))
@@ -52,7 +36,7 @@ struct VoyageMapView: View {
           MapScaleView()
         }
         .overlay(alignment: .topTrailing) {
-          Button("Fit voyage", systemImage: "arrow.up.left.and.arrow.down.right") { fit() }
+          Button("Fit voyage", systemImage: "arrow.up.left.and.arrow.down.right", action: fit)
             .buttonStyle(.bordered).background(.regularMaterial, in: Capsule()).padding(8)
         }
         .onMapCameraChange(frequency: .onEnd) { context in
@@ -64,8 +48,34 @@ struct VoyageMapView: View {
           )
         }
         .onAppear { if selectedPhotoId == nil { fit() } else { focusSelection() } }
-        .onChange(of: selectedPhotoId) { focusSelection() }
+        .onChange(of: selectedPhotoId, focusSelection)
       }.frame(minHeight: 320)
+    }
+  }
+
+  func open(_ cluster: PhotoPinCluster) -> () -> Void { { select(cluster.members) } }
+
+  func isSelected(_ cluster: PhotoPinCluster) -> Bool {
+    guard let selectedPhotoId else { return false }
+    return cluster.members.contains(selectedPhotoId)
+  }
+
+  @MapContentBuilder
+  func annotation(for cluster: PhotoPinCluster) -> some MapContent {
+    if let precision = cluster.coordinate.precisionM {
+      MapCircle(center: cluster.coordinate.mapCoordinate, radius: sqrt(2) * precision)
+        .foregroundStyle(Design.pin.opacity(0.15))
+    }
+    Annotation("Photographs", coordinate: cluster.coordinate.mapCoordinate) {
+      Button(action: open(cluster)) {
+        Label("\(cluster.members.count)", systemImage: "mappin.circle.fill").padding(10)
+          .background(
+            isSelected(cluster)
+              ? Color.accentColor : Design.pin,
+            in: Capsule()
+          ).foregroundStyle(.white)
+      }.accessibilityLabel("View \(cluster.members.count) photographs at this location")
+        .frame(minWidth: 44, minHeight: 44)
     }
   }
 

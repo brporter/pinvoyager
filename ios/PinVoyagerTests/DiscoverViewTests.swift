@@ -102,7 +102,7 @@ final class DiscoverViewTests: XCTestCase {
     await map.query(model: app, width: 512)
     let cluster = try XCTUnwrap(map.clusters.first)
     let initial = map.region.span.longitudeDelta
-    map.activate(cluster, width: 512, router: router)
+    map.activation(for: cluster, width: 512, router: router)()
     XCTAssertEqual(map.position.region?.span.longitudeDelta, initial / 4)
     XCTAssertTrue(router.discoverPath.isEmpty)
     map.cameraChanged(
@@ -111,7 +111,7 @@ final class DiscoverViewTests: XCTestCase {
         span: MKCoordinateSpan(latitudeDelta: 0.0001, longitudeDelta: 0.0001)
       )
     )
-    map.activate(cluster, width: 512, router: router)
+    map.activation(for: cluster, width: 512, router: router)()
     XCTAssertEqual(map.selectedCluster?.id, cluster.id)
     let selected = try XCTUnwrap(cluster.voyages.first)
     map.open(selected, router: router)
@@ -169,5 +169,187 @@ final class DiscoverViewTests: XCTestCase {
     app.network = .offline
     try await awaitFeature { map.clusters.isEmpty }
     XCTAssertNil(map.selectedCluster)
+  }
+}
+
+// Use SwiftUI's real button trigger in an isolated host. A test chooses a button
+// by its role, or by its vertical position in a small, known fixture.
+@MainActor
+final class FeatureButtons {
+  struct Entry {
+    let center: CGFloat
+    let role: ButtonRole?
+    let press: @MainActor () -> Void
+  }
+
+  private var revision = 0
+  fileprivate var entries: [UUID: Entry] = [:] {
+    didSet { revision += 1 }
+  }
+
+  func visible(role: ButtonRole? = nil) -> [Entry] {
+    entries.values.filter { $0.role == role }.sorted { $0.center < $1.center }
+  }
+
+  func pressLast(
+    role: ButtonRole? = nil,
+    file: StaticString = #filePath,
+    line: UInt = #line
+  ) async throws {
+    // Wait for the current set of rows to settle after asynchronous content changes.
+    var previousRevision: Int?
+    try await awaitFeature(file: file, line: line) {
+      defer { previousRevision = self.revision }
+      return self.revision == previousRevision && !self.visible(role: role).isEmpty
+    }
+    let button = try XCTUnwrap(visible(role: role).last, file: file, line: line)
+    button.press()
+  }
+
+  struct Style: PrimitiveButtonStyle {
+    let buttons: FeatureButtons
+
+    func makeBody(configuration: Configuration) -> some View {
+      Control(configuration: configuration, buttons: buttons)
+    }
+
+    private struct Control: View {
+      let configuration: PrimitiveButtonStyleConfiguration
+      let buttons: FeatureButtons
+      @Environment(\.isEnabled)
+      private var enabled
+      @State
+      private var id = UUID()
+
+      var body: some View {
+        configuration.label.background {
+          GeometryReader { proxy in
+            let center = proxy.frame(in: .global).midY
+            Color.clear
+              .onChange(of: enabled ? center : nil, initial: true) { _, position in
+                buttons.entries[id] = position.map {
+                  Entry(center: $0, role: configuration.role, press: { configuration.trigger() })
+                }
+              }
+              .onDisappear { buttons.entries[id] = nil }
+          }
+        }
+      }
+    }
+  }
+}
+
+extension DiscoverViewTests {
+  func testSelectingClusterPresentsItsVoyagesAndAllowsOpeningOne() async throws {
+    let app = try await makeSettingsApp(
+      unlockedWorkspace(),
+      replies: Array(repeating: mapReply(), count: 8)
+    )
+    app.network = .wifi(constrained: false)
+    let map = DiscoveryMapPresentation()
+    let router = SceneRouter()
+    let window = try hostFeature(DiscoveryMapView(presentation: map), app: app, router: router)
+    defer { window.isHidden = true }
+    let root = try XCTUnwrap(window.rootViewController)
+    try await awaitFeature { !map.clusters.isEmpty }
+    let cluster = try XCTUnwrap(map.clusters.first)
+    let voyage = try XCTUnwrap(cluster.voyages.first)
+    map.selectedCluster = cluster
+    try await awaitFeature { root.presentedViewController?.isBeingPresented == false }
+    XCTAssertEqual(map.selectedCluster?.voyages.first?.id, voyage.id)
+    map.openAction(voyage, router: router)()
+    try await awaitFeature { root.presentedViewController == nil }
+    XCTAssertEqual(router.discoverPath, [.voyage(voyage.id)])
+    XCTAssertNil(map.selectedCluster)
+  }
+
+  func testDiscoveryLoadsRecentVoyagesAndStartsMapOnlyWhenSelected() async throws {
+    let page = try Data(
+      contentsOf: Fixtures.directory("api").appendingPathComponent("voyage_list.json")
+    )
+    let transport = try StubHTTP(
+      [HTTPResponse(status: 200, body: page)] + Array(repeating: mapReply(), count: 12)
+    )
+    let credentials = TestCredentials()
+    let app = AppModel(
+      store: try CoreDataWorkspaceStore(url: nil),
+      client: APIClient(origin: try testOrigin(), transport: transport, credentials: credentials),
+      credentials: credentials
+    )
+    let window = try hostFeature(DiscoverView(), app: app, router: SceneRouter())
+    defer { window.isHidden = true }
+    try await awaitFeature { !app.discover.isEmpty }
+    let requests = await transport.requests
+    XCTAssertFalse(requests.contains { $0.url?.path == "/api/map" })
+    func segmented(in root: UIView) -> UISegmentedControl? {
+      if let control = root as? UISegmentedControl { return control }
+      for child in root.subviews {
+        if let control = segmented(in: child) { return control }
+      }
+      return nil
+    }
+    let picker = try XCTUnwrap(segmented(in: window))
+    XCTAssertEqual(picker.selectedSegmentIndex, 0)
+    picker.selectedSegmentIndex = 1
+    picker.sendActions(for: .valueChanged)
+    try await awaitFeature { await transport.requests.contains { $0.url?.path == "/api/map" } }
+    picker.selectedSegmentIndex = 0
+    picker.sendActions(for: .valueChanged)
+    XCTAssertNil(app.discoverError)
+    XCTAssertFalse(app.discover.isEmpty)
+  }
+
+  func testHostedMapErrorCanBeRetriedWithoutLosingCamera() async throws {
+    let app = try await makeSettingsApp(
+      unlockedWorkspace(),
+      replies: [response(503, "{}"), mapReply()]
+    )
+    app.network = .wifi(constrained: false)
+    let map = DiscoveryMapPresentation()
+    let window = try hostFeature(
+      DiscoveryMapView(presentation: map),
+      app: app,
+      router: SceneRouter()
+    )
+    defer { window.isHidden = true }
+    try await awaitFeature { map.error != nil }
+    let longitude = map.region.center.longitude
+    map.retry()
+    try await awaitFeature { !map.clusters.isEmpty }
+    XCTAssertNil(map.error)
+    XCTAssertEqual(map.region.center.longitude, longitude, accuracy: 0.001)
+  }
+}
+
+extension DiscoverViewTests {
+  func testRecentVoyageRetryAndPaginationKeepTheSameAccount() async throws {
+    let bytes = try Data(
+      contentsOf: Fixtures.directory("api").appendingPathComponent("voyage_list.json")
+    )
+    let state = unlockedWorkspace()
+    let app = try await makeSettingsApp(
+      state,
+      replies: [
+        response(503, "{}"), response(200, #"{"voyages":[],"next_before":"older"}"#),
+        HTTPResponse(status: 200, body: bytes),
+      ]
+    )
+    app.network = .wifi(constrained: false)
+    let buttons = FeatureButtons()
+    let window = try hostFeature(
+      DiscoverView().buttonStyle(FeatureButtons.Style(buttons: buttons)),
+      app: app,
+      router: SceneRouter()
+    )
+    defer { window.isHidden = true }
+    try await awaitFeature { app.discoverError != nil }
+    try await buttons.pressLast()
+    try await awaitFeature { app.discoverCursor == "older" }
+    XCTAssertTrue(app.discover.isEmpty)
+    XCTAssertNil(app.discoverError)
+    try await buttons.pressLast()
+    try await awaitFeature { !app.discover.isEmpty }
+    XCTAssertEqual(app.activeAccountId, state.account.id)
+    XCTAssertNil(app.discoverError)
   }
 }

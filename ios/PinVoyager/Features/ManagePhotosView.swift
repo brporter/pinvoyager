@@ -14,16 +14,6 @@ struct ManagePhotosView: View {
   @State
   var management = PhotoManagement()
 
-  @State
-  private var importing = false
-
-  @State
-  private var removalConfirmation = false
-
-  private var photos: [LocalPhoto] { model.workspace?.photos(for: voyage.id) ?? [] }
-
-  private var ids: [UUID] { photos.map(\.id) }
-
   private var armed: Bool {
     guard let state = model.workspace else { return false }
     return state.publicationIntents.contains {
@@ -32,6 +22,11 @@ struct ManagePhotosView: View {
   }
 
   var body: some View {
+    @Bindable
+    var management = management
+    let actions = PhotoManagementActions(management: management, voyage: voyage, model: model)
+    let photos = actions.photos
+    let ids = actions.ids
     NavigationStack {
       List {
         Section {
@@ -51,9 +46,7 @@ struct ManagePhotosView: View {
           if let photo = photos.first(where: { $0.id == id }) {
             HStack {
               if management.selecting {
-                Button {
-                  management.arrangement.toggleSelection(id)
-                } label: {
+                Button(action: management.toggleSelection(id)) {
                   Image(
                     systemName: management.arrangement.selected.contains(id)
                       ? "checkmark.circle.fill" : "circle"
@@ -68,18 +61,14 @@ struct ManagePhotosView: View {
               Text(photo.filename)
               if management.reordering {
                 Spacer()
-                Button {
-                  management.arrangement.move(id, by: -1)
-                } label: {
+                Button(action: management.move(id, by: -1)) {
                   Image(systemName: "arrow.up").frame(width: 44, height: 44).contentShape(
                     Rectangle()
                   )
                 }
                 .accessibilityLabel("Move \(photo.filename) earlier")
                 .disabled(management.arrangement.ids.first == id)
-                Button {
-                  management.arrangement.move(id, by: 1)
-                } label: {
+                Button(action: management.move(id, by: 1)) {
                   Image(systemName: "arrow.down").frame(width: 44, height: 44).contentShape(
                     Rectangle()
                   )
@@ -89,36 +78,37 @@ struct ManagePhotosView: View {
               }
             }.buttonStyle(.borderless)
           }
-        }.onMove { indices, destination in
-          management.move(indices, to: destination)
-        }
+        }.onMove(perform: management.move)
         Section {
           if management.reordering {
-            Button("Save order") {
-              Task { await management.saveOrder(voyage, model: model) }
-            }.disabled(management.saving || management.arrangement.ids == ids || armed)
-            Button("Cancel order changes", role: .cancel) {
-              management.arrangement.reset(ids)
-              management.reordering = false
-            }
+            Button("Save order", action: actions.saveOrder).disabled(
+              management.saving || management.arrangement.ids == ids || armed
+            )
+            Button("Cancel order changes", role: .cancel, action: actions.cancelOrder)
           } else {
-            Button(management.selecting ? "Done selecting" : "Select") {
-              management.selecting.toggle()
-              management.arrangement.reset(ids)
-            }.disabled(armed)
+            Button(
+              management.selecting ? "Done selecting" : "Select",
+              action: actions.toggleSelection
+            ).disabled(armed)
             if management.selecting {
-              Button("Remove selected", role: .destructive) { removalConfirmation = true }
+              Button("Remove selected", role: .destructive, action: management.confirmRemoval)
                 .disabled(management.arrangement.selected.isEmpty || management.saving || armed)
             } else {
-              Button("Reorder") { management.reordering = true }.disabled(photos.count < 2 || armed)
-              Button("Add photos", systemImage: "plus") { importing = true }.disabled(armed)
+              Button("Reorder", action: management.reorder).disabled(photos.count < 2 || armed)
+              Button("Add photos", systemImage: "plus", action: management.addPhotos).disabled(
+                armed
+              )
             }
           }
         }
       }
       .environment(\.editMode, .constant(management.reordering ? .active : .inactive))
       .navigationTitle("Manage photos").navigationBarTitleDisplayMode(.inline)
-      .toolbar { Button("Done") { dismiss() }.disabled(management.reordering || management.saving) }
+      .toolbar {
+        Button("Done", action: dismiss.callAsFunction).disabled(
+          management.reordering || management.saving
+        )
+      }
       .onAppear { management.arrangement.reset(ids) }
       .onChange(of: ids) { _, value in
         management.reconcile(value)
@@ -128,22 +118,22 @@ struct ManagePhotosView: View {
           HStack {
             Text("Photos removed")
             Spacer()
-            Button("Undo removals") {
-              Task { await management.undoRemoval(voyage, model: model) }
-            }.disabled(management.saving)
+            Button("Undo removals", action: actions.undoRemoval).disabled(management.saving)
           }.padding().background(.regularMaterial)
         }
       }
       .interactiveDismissDisabled(management.reordering || management.saving)
-      .sheet(isPresented: $importing) { PhotoImportView(voyage: voyage) }
+      .sheet(isPresented: $management.importing) { PhotoImportView(voyage: voyage) }
       .confirmationDialog(
         "Remove \(management.arrangement.selected.count) photographs?",
-        isPresented: $removalConfirmation,
+        isPresented: $management.removalConfirmation,
         titleVisibility: .visible
       ) {
-        Button("Remove \(management.arrangement.selected.count) photographs", role: .destructive) {
-          Task { await management.removeSelected(voyage, model: model) }
-        }
+        Button(
+          "Remove \(management.arrangement.selected.count) photographs",
+          role: .destructive,
+          action: actions.removeSelected
+        )
       } message: {
         Text(
           "Uploaded photos will be deleted from this voyage and the website when synchronized. Sources stay saved until uncertain uploads and removals have been checked."
@@ -154,14 +144,52 @@ struct ManagePhotosView: View {
 }
 
 @MainActor
+struct PhotoManagementActions {
+  let management: PhotoManagement
+  let voyage: LocalVoyage
+  let model: AppModel
+
+  var photos: [LocalPhoto] { model.workspace?.photos(for: voyage.id) ?? [] }
+  var ids: [UUID] { photos.map(\.id) }
+
+  func cancelOrder() {
+    management.arrangement.reset(ids)
+    management.reordering = false
+  }
+
+  func toggleSelection() {
+    management.selecting.toggle()
+    management.arrangement.reset(ids)
+  }
+
+  func saveOrder() { Task { await management.saveOrder(voyage, model: model) } }
+  func removeSelected() { Task { await management.removeSelected(voyage, model: model) } }
+  func undoRemoval() { Task { await management.undoRemoval(voyage, model: model) } }
+}
+
+@MainActor
 @Observable
 final class PhotoManagement {
   var arrangement = PhotoArrangement(ids: [])
+  var importing = false
+  var removalConfirmation = false
   var selecting = false
   var reordering = false
   private(set) var removed: Set<UUID> = []
   private(set) var saving = false
   private(set) var error: String?
+
+  func reorder() { reordering = true }
+  func addPhotos() { importing = true }
+  func confirmRemoval() { removalConfirmation = true }
+
+  func toggleSelection(_ id: UUID) -> () -> Void {
+    { self.arrangement.toggleSelection(id) }
+  }
+
+  func move(_ id: UUID, by offset: Int) -> () -> Void {
+    { self.arrangement.move(id, by: offset) }
+  }
 
   func move(_ indices: IndexSet, to destination: Int) {
     var order = arrangement.ids

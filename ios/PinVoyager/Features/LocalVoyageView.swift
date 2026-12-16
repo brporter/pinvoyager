@@ -15,37 +15,13 @@ struct LocalVoyageView: View {
   let id: UUID
 
   @State
-  private var managing = false
-
-  @State
-  private var editing = false
-
-  @State
-  private var importing = false
-
-  @State
-  private var publication = false
-
-  @State
   private var privateLocations = false
-
-  @State
-  private var unpublishConfirmation = false
 
   @State
   var actions = VoyageOwnerActions()
 
   @AccessibilityFocusState
   private var focusedPhoto: UUID?
-
-  @State
-  private var recovering: LocalPhoto?
-
-  @State
-  private var removing: LocalPhoto?
-
-  @State
-  private var removeDownload = false
 
   private var publicationArmed: Bool {
     guard let state = model.workspace else { return false }
@@ -57,7 +33,11 @@ struct LocalVoyageView: View {
   var body: some View {
     @Bindable
     var actions = actions
-    if let voyage = model.workspace?.voyages.first(where: { $0.id == id && !$0.deleted }) {
+    let commands = VoyageOwnerCommands(actions: actions, id: id, model: model)
+    if let workspace = model.workspace,
+      let voyage = workspace.voyages.first(where: { $0.id == id && !$0.deleted })
+    {
+      let photos = workspace.photos(for: id)
       List {
         Section {
           VoyageHeading(title: voyage.fields.title, description: voyage.fields.description)
@@ -77,10 +57,9 @@ struct LocalVoyageView: View {
           Toggle("Private locations (only you)", isOn: $privateLocations)
           VoyageMapView(
             pins: actions.pins(voyage, photos: photos, privateLocations: privateLocations),
-            selectedPhotoId: actions.selectedMapPhoto
-          ) { members in
-            actions.openCluster(members, photos: photos)
-          }
+            selectedPhotoId: actions.selectedMapPhoto,
+            select: commands.openCluster
+          )
           Text(
             privateLocations
               ? "Exact recorded locations — private metadata" : "Public location preview"
@@ -90,9 +69,7 @@ struct LocalVoyageView: View {
           "\(photos.count) photos · \(photos.filter { $0.coordinate == nil }.count) without location"
         ) {
           ForEach(photos) { photo in
-            Button {
-              actions.open(photo)
-            } label: {
+            Button(action: actions.openPhoto(photo)) {
               HStack {
                 if let remote = photo.serverId, photo.source == nil, photo.offlineCopy == nil {
                   RemoteImage(path: "/api/photos/\(remote)/thumb", accountId: model.activeAccountId)
@@ -116,20 +93,28 @@ struct LocalVoyageView: View {
                 }
               }
             }.swipeActions {
-              Button("Replace source") { recovering = photo }.disabled(publicationArmed)
-              Button("Remove", role: .destructive) { removing = photo }.disabled(publicationArmed)
+              Button("Replace source", action: actions.recover(photo)).disabled(publicationArmed)
+              Button("Remove", role: .destructive, action: actions.confirmRemoval(photo)).disabled(
+                publicationArmed
+              )
             }.contextMenu {
-              Button("Recover or replace source") { recovering = photo }.disabled(publicationArmed)
+              Button("Recover or replace source", action: actions.recover(photo)).disabled(
+                publicationArmed
+              )
             }.accessibilityFocused($focusedPhoto, equals: photo.id)
           }
-          Button("Manage photos") { managing = true }.disabled(publicationArmed)
-          Button("Add photos", systemImage: "plus") { importing = true }.disabled(publicationArmed)
+          Button("Manage photos", action: actions.managePhotos).disabled(publicationArmed)
+          Button("Add photos", systemImage: "plus", action: actions.addPhotos).disabled(
+            publicationArmed
+          )
         }
         Section {
           if !voyage.confirmedPublished {
-            Button("Review publication") { publication = true }.disabled(publicationArmed)
+            Button("Review publication", action: actions.reviewPublication).disabled(
+              publicationArmed
+            )
           } else {
-            Button("Make voyage private") { unpublishConfirmation = true }
+            Button("Make voyage private", action: actions.confirmUnpublish)
           }
           if let remote = voyage.serverId {
             if voyage.confirmedPublished {
@@ -143,14 +128,17 @@ struct LocalVoyageView: View {
           if voyage.serverId != nil {
             if photos.contains(where: { $0.offlineCopy != nil }) {
               Label("Website copy available offline", systemImage: "arrow.down.circle.fill")
-              Button("Remove downloaded copy", role: .destructive) { removeDownload = true }
+              Button(
+                "Remove downloaded copy",
+                role: .destructive,
+                action: actions.confirmDownloadRemoval
+              )
             }
             Button(
               model.downloadingVoyages.contains(id)
-                ? "Downloading website copy…" : "Download website copy"
-            ) {
-              Task { await model.downloadOwnerCopy(id) }
-            }.disabled(
+                ? "Downloading website copy…" : "Download website copy",
+              action: commands.download
+            ).disabled(
               model.offline || !model.signedIn || model.downloadingVoyages.contains(id)
                 || model.capabilities?.ownerOfflineDownloads != true
             )
@@ -169,67 +157,62 @@ struct LocalVoyageView: View {
           HStack {
             Text("Photo removed")
             Spacer()
-            Button("Undo removal") {
-              Task { await actions.undoRemoval(photoId, model: model) }
-            }
+            Button("Undo removal", action: commands.undoRemoval(photoId))
           }.padding().background(.regularMaterial)
         }
       }
       .toolbar {
-        Button("Edit details") { editing = true }.disabled(
+        Button("Edit details", action: actions.editDetails).disabled(
           voyage.serverId != nil && voyage.revision == nil
         )
       }
       .task(
         id: LocalRefreshRequest(voyageId: id, access: model.publicAccess, active: phase == .active)
       ) {
-        guard !AppBootstrap.isUITesting, phase == .active else { return }
-        await actions.observe(id, model: model) { phase == .active }
+        await actions.observe(id, model: model) { !AppBootstrap.isUITesting && phase == .active }
       }
       .onChange(of: router.ownerAction, initial: true) { _, action in
         switch action {
         case .edit(let target) where target == id:
-          editing = true
+          actions.editDetails()
           router.ownerAction = nil
         case .addPhotos(let target) where target == id:
-          importing = true
+          actions.addPhotos()
           router.ownerAction = nil
         default: break
         }
       }
-      .sheet(isPresented: $managing) { ManagePhotosView(voyage: voyage) }
-      .sheet(isPresented: $editing) { VoyageEditor(voyage: voyage) }
-      .sheet(item: $recovering) { PhotoRecoveryView(photo: $0) }
-      .sheet(isPresented: $importing) { PhotoImportView(voyage: voyage) }
-      .sheet(isPresented: $publication) { PublicationReview(voyageId: id) }
+      .sheet(isPresented: $actions.managing) { ManagePhotosView(voyage: voyage) }
+      .sheet(isPresented: $actions.editing) { VoyageEditor(voyage: voyage) }
+      .sheet(item: $actions.recovering) { PhotoRecoveryView(photo: $0) }
+      .sheet(isPresented: $actions.importing) { PhotoImportView(voyage: voyage) }
+      .sheet(isPresented: $actions.publication) { PublicationReview(voyageId: id) }
       .fullScreenCover(
         item: $actions.galleryPhoto,
         onDismiss: { focusedPhoto = actions.galleryAnchor }
       ) { photo in
-        OwnerGallery(voyageId: id, selectedId: photo.id, members: actions.galleryMembers) {
-          actions.selectedMapPhoto = $0
-        }
+        OwnerGallery(
+          voyageId: id,
+          selectedId: photo.id,
+          members: actions.galleryMembers,
+          showOnMap: actions.showOnMap
+        )
       }
       .confirmationDialog(
         "Remove downloaded copy?",
-        isPresented: $removeDownload,
+        isPresented: $actions.removeDownload,
         titleVisibility: .visible
       ) {
-        Button("Remove download", role: .destructive) { Task { await model.removeOwnerCopy(id) } }
+        Button("Remove download", role: .destructive, action: commands.removeDownload)
       } message: {
         Text("Your website photos and locally imported originals remain saved.")
       }
       .confirmationDialog(
         "Remove this photograph from the voyage?",
-        isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
+        isPresented: $actions.removalPresented,
         titleVisibility: .visible
       ) {
-        Button("Remove from voyage", role: .destructive) {
-          if let photo = removing {
-            Task { await actions.remove(photo, model: model) }
-          }
-          removing = nil
-        }
+        Button("Remove from voyage", role: .destructive, action: commands.removePhoto)
       } message: {
         Text(
           "If uploaded, the photograph will be deleted from the website when synchronized. Its source is retained until the outcome is known."
@@ -237,12 +220,10 @@ struct LocalVoyageView: View {
       }
       .confirmationDialog(
         "Make voyage private?",
-        isPresented: $unpublishConfirmation,
+        isPresented: $actions.unpublishConfirmation,
         titleVisibility: .visible
       ) {
-        Button("Make voyage private") {
-          Task { await actions.unpublish(id, model: model) }
-        }
+        Button("Make voyage private", action: commands.unpublish)
       } message: {
         Text("The voyage remains public until the server confirms unpublication.")
       }
@@ -250,8 +231,6 @@ struct LocalVoyageView: View {
       ContentUnavailableView("This voyage is unavailable", systemImage: "suitcase")
     }
   }
-
-  private var photos: [LocalPhoto] { model.workspace?.photos(for: id) ?? [] }
 }
 
 struct PublicationReview: View {
@@ -264,7 +243,7 @@ struct PublicationReview: View {
   let voyageId: UUID
 
   @State
-  private var accepted = false
+  var accepted = false
 
   @State
   var queued = false
@@ -272,14 +251,16 @@ struct PublicationReview: View {
   var body: some View {
     NavigationStack {
       Form {
-        if let voyage = model.workspace?.voyages.first(where: { $0.id == voyageId }) {
+        if let workspace = model.workspace,
+          let voyage = workspace.voyages.first(where: { $0.id == voyageId })
+        {
           Section {
             VoyageHeading(title: voyage.fields.title, description: voyage.fields.description)
             Text(voyage.fields.granularity.label)
             if voyage.fields.granularity == .exact {
               Label("Exact recorded locations will be public", systemImage: "location.fill")
             }
-            Text("\(model.workspace?.photos(for: voyageId).count ?? 0) photos")
+            Text("\(workspace.photos(for: voyageId).count) photos")
             Text(
               "Anyone with the link can view this voyage. It can also appear in Discover and your public profile."
             )
@@ -299,25 +280,27 @@ struct PublicationReview: View {
                 ).font(.footnote)
               }
               Button(
-                model.offline || !model.nativeSupported ? "Queue publication" : "Publish when ready"
-              ) { queue() }.disabled(!accepted || validationMessage != nil)
+                model.offline || !model.nativeSupported
+                  ? "Queue publication" : "Publish when ready",
+                action: VoyageOwnerActions.submitReview(
+                  voyageId,
+                  accepted: accepted,
+                  queued: $queued,
+                  model: model
+                )
+              ).disabled(!accepted || validationMessage != nil)
               if let validationMessage { Text(validationMessage).foregroundStyle(.secondary) }
             }
           }
         }
-      }.navigationTitle("Publication review").toolbar { Button("Close") { dismiss() } }
+      }.navigationTitle("Publication review").toolbar {
+        Button("Close", action: dismiss.callAsFunction)
+      }
     }
   }
 
   private var validationMessage: String? {
     VoyageOwnerActions.validationMessage(voyageId, workspace: model.workspace)
-  }
-
-  private func queue() {
-    Task {
-      queued = await VoyageOwnerActions.queue(voyageId, accepted: accepted, model: model)
-      if queued { await model.sync() }
-    }
   }
 }
 
@@ -328,8 +311,58 @@ private struct LocalRefreshRequest: Hashable {
 }
 
 @MainActor
+struct VoyageOwnerCommands {
+  let actions: VoyageOwnerActions
+  let id: UUID
+  let model: AppModel
+
+  func openCluster(_ members: [UUID]) {
+    guard let workspace = model.workspace else { return }
+    actions.openCluster(members, photos: workspace.photos(for: id))
+  }
+
+  func download() { Task { await model.downloadOwnerCopy(id) } }
+  func removeDownload() { Task { await model.removeOwnerCopy(id) } }
+  func unpublish() { Task { await actions.unpublish(id, model: model) } }
+
+  func removePhoto() {
+    guard let photo = actions.removing else { return }
+    actions.removalPresented = false
+    Task { await actions.remove(photo, model: model) }
+  }
+
+  func undoRemoval(_ photoId: UUID) -> () -> Void {
+    { Task { await actions.undoRemoval(photoId, model: model) } }
+  }
+}
+
+@MainActor
 @Observable
 final class VoyageOwnerActions {
+  var managing = false
+  var editing = false
+  var importing = false
+  var publication = false
+  var unpublishConfirmation = false
+  var recovering: LocalPhoto?
+  private(set) var removing: LocalPhoto?
+  var removeDownload = false
+  var removalPresented: Bool {
+    get { removing != nil }
+    set { if !newValue { removing = nil } }
+  }
+
+  func editDetails() { editing = true }
+  func addPhotos() { importing = true }
+  func managePhotos() { managing = true }
+  func reviewPublication() { publication = true }
+  func confirmUnpublish() { unpublishConfirmation = true }
+  func confirmDownloadRemoval() { removeDownload = true }
+  func showOnMap(_ id: UUID) { selectedMapPhoto = id }
+  func openPhoto(_ photo: LocalPhoto) -> () -> Void { { self.open(photo) } }
+  func recover(_ photo: LocalPhoto) -> () -> Void { { self.recovering = photo } }
+  func confirmRemoval(_ photo: LocalPhoto) -> () -> Void { { self.removing = photo } }
+
   var galleryPhoto: LocalPhoto?
   private(set) var galleryMembers: Set<UUID>?
   private(set) var galleryAnchor: UUID?
@@ -362,7 +395,7 @@ final class VoyageOwnerActions {
 
   func observe(_ id: UUID, model: AppModel, isActive: () -> Bool) async {
     try? await ForegroundPolling.observe { () -> [String]? in
-      guard !model.offline, model.signedIn, isActive() else { return nil }
+      guard isActive(), !model.offline, model.signedIn else { return nil }
       await model.sync()
       await model.refreshVoyage(id)
       return pollingState(id, workspace: model.workspace)
@@ -411,6 +444,20 @@ final class VoyageOwnerActions {
       _ = try PublicationIntent.review(voyage: voyage, photos: state.photos(for: id), at: Date())
       return nil
     } catch { return error.localizedDescription }
+  }
+
+  static func submitReview(
+    _ id: UUID,
+    accepted: Bool,
+    queued: Binding<Bool>,
+    model: AppModel
+  ) -> () -> Void {
+    {
+      Task {
+        queued.wrappedValue = await queue(id, accepted: accepted, model: model)
+        if queued.wrappedValue { await model.sync() }
+      }
+    }
   }
 
   static func queue(_ id: UUID, accepted: Bool, model: AppModel) async -> Bool {

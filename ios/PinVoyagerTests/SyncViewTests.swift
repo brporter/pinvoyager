@@ -268,3 +268,124 @@ extension SyncViewTests {
     XCTAssertFalse(app.syncing)
   }
 }
+
+extension SyncViewTests {
+  func testReportButtonQueuesForSignedInUsersAndRedirectsGuestsAfterDismissal() async throws {
+    for guest in [false, true] {
+      let state = unlockedWorkspace()
+      let app = try await makeSettingsApp(state)
+      if guest { app.workspace = nil; app.activeAccountId = nil }
+      let router = SceneRouter()
+      let report = ReportSubmission()
+      let buttons = FeatureButtons()
+      let target = "voyage:\(UUID())"
+      let view = ReportView(target: target, report: report).buttonStyle(
+        FeatureButtons.Style(buttons: buttons)
+      )
+      let window = try hostFeature(view, app: app, router: router)
+      defer { window.isHidden = true }
+      try await buttons.pressLast()
+      if guest {
+        XCTAssertTrue(router.signInAfterDismiss)
+        XCTAssertFalse(router.showingSignIn)
+        router.sheetDismissed()
+        XCTAssertTrue(router.showingSignIn)
+        XCTAssertFalse(report.queued)
+      } else {
+        try await awaitFeature { report.queued && !report.submitting }
+        XCTAssertFalse(router.showingSignIn)
+        XCTAssertFalse(report.received(in: app.workspace))
+        XCTAssertEqual(app.workspace?.operations.count, 1)
+        XCTAssertEqual(
+          app.workspace?.operations.first?.kind,
+          .report(target: target, reason: "privacy_concern", details: "")
+        )
+      }
+    }
+  }
+
+  func testSyncCancelButtonWithdrawsOnlyTheSelectedPublication() async throws {
+    var state = workspaceWithPhotos(remote: true)
+    let voyage = state.voyages[0]
+    let intent = try PublicationIntent.review(voyage: voyage, photos: state.photos, at: Date())
+    state.publicationIntents = [intent]
+    let app = try await makeSettingsApp(state)
+    let buttons = FeatureButtons()
+    let window = try hostFeature(
+      SyncView().buttonStyle(FeatureButtons.Style(buttons: buttons)).frame(height: 1600),
+      app: app,
+      router: SceneRouter()
+    )
+    defer { window.isHidden = true }
+    try await buttons.pressLast(role: .destructive)
+    try await awaitFeature { app.workspace?.publicationIntents.first?.status == .canceled }
+    XCTAssertEqual(app.workspace?.publicationIntents.first?.id, intent.id)
+    XCTAssertEqual(app.workspace?.voyages.first?.confirmedPublished, false)
+    XCTAssertNil(app.error)
+  }
+
+  func testSyncRetryButtonRequeuesAttentionItem() async throws {
+    var state = unlockedWorkspace()
+    var operation = OutboxOperation(
+      accountId: state.account.id,
+      generation: 0,
+      voyageId: nil,
+      kind: .block(userId: UUID(), blocked: true)
+    )
+    operation.state = .attention
+    operation.lastError = "Retry needed"
+    operation.attempts = 2
+    state.operations = [operation]
+    let app = try await makeSettingsApp(state)
+    let buttons = FeatureButtons()
+    let window = try hostFeature(
+      SyncView().buttonStyle(FeatureButtons.Style(buttons: buttons)).frame(height: 1600),
+      app: app,
+      router: SceneRouter()
+    )
+    defer { window.isHidden = true }
+    try await buttons.pressLast()
+    try await awaitFeature { app.workspace?.operations.first?.state == .waiting }
+    XCTAssertEqual(app.workspace?.operations.first?.id, operation.id)
+    XCTAssertEqual(app.workspace?.operations.first?.attempts, 0)
+    XCTAssertNil(app.workspace?.operations.first?.lastError)
+  }
+
+  #if DEBUG
+    func testNotificationDiagnosticsReadStatusWithoutChangingPermissions() async throws {
+      let app = try await makeSettingsApp(unlockedWorkspace())
+      let window = try hostFeature(
+        NotificationPermissionDiagnostics(),
+        app: app,
+        router: SceneRouter()
+      )
+      defer { window.isHidden = true }
+      let before = app.workspace?.policy.notifyOnPublication
+      XCTAssertEqual(
+        NotificationPermissionDiagnostics.label(.notDetermined),
+        "Notification authorization: notDetermined"
+      )
+      XCTAssertEqual(
+        NotificationPermissionDiagnostics.label(.authorized),
+        "Notification authorization: 2"
+      )
+      await Task.yield()
+      XCTAssertEqual(app.workspace?.policy.notifyOnPublication, before)
+    }
+  #endif
+
+  func testMultipleImportBatchesRemainIndependentInSettings() async throws {
+    var state = workspaceWithPhotos()
+    state.photos[0].importBatchId = UUID()
+    state.photos[1].importBatchId = UUID()
+    let app = try await makeSettingsApp(state)
+    let window = try hostFeature(
+      SyncSettingsView().frame(height: 2800),
+      app: app,
+      router: SceneRouter()
+    )
+    defer { window.isHidden = true }
+    XCTAssertEqual(Set(try XCTUnwrap(app.workspace).photos.compactMap(\.importBatchId)).count, 2)
+    XCTAssertTrue(try XCTUnwrap(app.workspace).photos.allSatisfy { $0.cellularException != true })
+  }
+}

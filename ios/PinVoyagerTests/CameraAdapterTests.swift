@@ -1,5 +1,9 @@
 @preconcurrency import AVFoundation
 import CoreLocation
+import ImageIO
+import PinVoyagerDomain
+import UIKit
+import UniformTypeIdentifiers
 import XCTest
 
 @testable import PinVoyager
@@ -149,7 +153,7 @@ final class CameraAdapterTests: XCTestCase {
       },
       makeInput: Self.metadataInput
     )
-    let controller = CameraController(engine: engine, permission: { false })
+    let controller = CameraController(engine: engine, permission: { _ in false })
     let view = CameraView(controller: controller) { _ in XCTFail() }
     let committed = expectation(description: "Switched input")
     probe.committed = committed
@@ -165,5 +169,93 @@ final class CameraAdapterTests: XCTestCase {
     view.retake()
     XCTAssertNil(controller.photo)
     XCTAssertNil(controller.error)
+  }
+}
+
+private final class ShutterProbe: CameraPhotoOutput {
+  var supportedFlashModes: [AVCaptureDevice.FlashMode] = [.off, .on]
+  var settings: [AVCapturePhotoSettings] = []
+  var delegates: [any AVCapturePhotoCaptureDelegate] = []
+
+  func capturePhoto(
+    with settings: AVCapturePhotoSettings,
+    delegate: any AVCapturePhotoCaptureDelegate
+  ) {
+    self.settings.append(settings)
+    delegates.append(delegate)
+  }
+}
+
+extension CameraAdapterTests {
+  func testFlashIsUsedOnlyWhenSupported() {
+    let output = ShutterProbe()
+    let delegate = StillPhotoDelegate { _ in XCTFail("The probe should not capture a photo") }
+    CaptureEngine.takePhoto(output, true, delegate)
+    CaptureEngine.takePhoto(output, false, delegate)
+    output.supportedFlashModes = [.off]
+    CaptureEngine.takePhoto(output, true, delegate)
+    XCTAssertEqual(output.settings.map(\.flashMode), [.on, .off, .off])
+    XCTAssertEqual(output.delegates.count, 3)
+    XCTAssertTrue(output.delegates.allSatisfy { $0 === delegate })
+  }
+
+  func testEncodingRejectsUnsupportedImageTypes() throws {
+    let coordinate = Coordinate(latitude: -12, longitude: 4)
+    let metadata = CameraController.locationMetadata(coordinate, properties: nil)
+    let gps = try XCTUnwrap(metadata[kCGImagePropertyGPSDictionary] as? [CFString: Any])
+    XCTAssertEqual(gps[kCGImagePropertyGPSLatitudeRef] as? String, "S")
+    XCTAssertEqual(gps[kCGImagePropertyGPSLongitudeRef] as? String, "E")
+    let image = UIGraphicsImageRenderer(size: CGSize(width: 4, height: 4)).pngData { _ in }
+    let source = try XCTUnwrap(CGImageSourceCreateWithData(image as CFData, nil))
+    XCTAssertThrowsError(
+      try CameraController.encodePhoto(
+        source,
+        as: UTType.plainText.identifier as CFString,
+        metadata: metadata
+      )
+    ) { error in
+      XCTAssertEqual(error as? CameraError, .unavailable)
+    }
+  }
+
+  func testUsePhotoImportsBeforeDismissing() async throws {
+    let controller = CameraController(permission: { _ in false })
+    let image = UIGraphicsImageRenderer(size: CGSize(width: 4, height: 4)).pngData { _ in }
+    controller.photo = image
+    let imported = expectation(description: "Captured photo imported")
+    let view = CameraView(controller: controller) { url in
+      XCTAssertEqual(try Data(contentsOf: url), image)
+      imported.fulfill()
+    }
+    view.savePhoto()
+    await fulfillment(of: [imported], timeout: 2)
+    XCTAssertNil(controller.error)
+    view.close()
+  }
+}
+
+extension CameraAdapterTests {
+  func testPhotoDelegateDeliversOriginalFileData() async {
+    let payload = Data([17, 16, 15])
+    let result: Result<Data, any Error> = await withCheckedContinuation { continuation in
+      let delegate = StillPhotoDelegate { continuation.resume(returning: $0) }
+      DeliverPhoto(delegate, payload)
+    }
+    XCTAssertEqual(try result.get(), payload)
+  }
+
+  func testMissingCameraInput() async throws {
+    let probe = CaptureProbe()
+    let engine = CaptureEngine(box: CaptureSessionBox(session: probe), makeInput: { _ in nil })
+    do {
+      try await engine.configure()
+      XCTFail("A missing camera cannot capture")
+    } catch {
+      XCTAssertEqual(error as? CameraError, .unavailable)
+      XCTAssertTrue(probe.devices.isEmpty)
+    }
+    #if targetEnvironment(simulator)
+      XCTAssertNil(try CaptureEngine.cameraInput(position: .back))
+    #endif
   }
 }

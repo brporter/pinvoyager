@@ -21,11 +21,10 @@
         let status = reply["status"].flatMap(Int.init)
       {
         let headers = Dictionary(
-          reply.compactMap { name, value -> (String, String)? in
+          uniqueKeysWithValues: reply.compactMap { name, value -> (String, String)? in
             guard name.hasPrefix("header.") else { return nil }
             return (String(name.dropFirst(7)), value)
-          },
-          uniquingKeysWith: { _, last in last }
+          }
         )
         return HTTPResponse(status: status, headers: headers, body: body)
       }
@@ -68,7 +67,7 @@
           CameraController(
             engine: FixedPhotoCapture(bytes: bytes),
             location: FixedCameraLocation(),
-            permission: { true }
+            permission: { _ in true }
           )
         }
       }

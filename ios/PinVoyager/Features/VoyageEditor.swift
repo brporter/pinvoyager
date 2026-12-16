@@ -27,12 +27,15 @@ struct VoyageEditor: View {
     }
   }
 
-  @State
-  private var closeConfirmation = false
-
   var body: some View {
     @Bindable
     var draft = draft
+    let actions = VoyageEditorActions(
+      draft: draft,
+      model: model,
+      router: router,
+      dismiss: dismiss.callAsFunction
+    )
     NavigationStack {
       Form {
         if publicationArmed {
@@ -50,23 +53,16 @@ struct VoyageEditor: View {
           if draft.fields.title.unicodeScalars.count > 180 {
             Text("\(draft.fields.title.unicodeScalars.count) / 200 characters").font(.caption)
           }
-          TextEditor(
-            text: Binding(
-              get: { draft.fields.description ?? "" },
-              set: { draft.fields.description = $0 }
-            )
-          )
-          .frame(height: 180).accessibilityLabel("Description")
-          if (draft.fields.description?.unicodeScalars.count ?? 0) > 7_500 {
-            Text("\(draft.fields.description?.unicodeScalars.count ?? 0) / 8,000 characters").font(
+          TextEditor(text: $draft.descriptionText)
+            .frame(height: 180).accessibilityLabel("Description")
+          if draft.descriptionText.unicodeScalars.count > 7_500 {
+            Text("\(draft.descriptionText.unicodeScalars.count) / 8,000 characters").font(
               .caption
             ).accessibilityIdentifier("voyage.description-count")
           }
         }
         Section {
-          Button {
-            draft.showingPrecision = true
-          } label: {
+          Button(action: draft.showPrecision) {
             LabeledContent("Location precision", value: draft.fields.granularity.label)
           }.accessibilityIdentifier("Location precision")
           Text(
@@ -80,15 +76,16 @@ struct VoyageEditor: View {
         if let fieldError = draft.fieldError { Section { ErrorNotice(message: fieldError) } }
         Section {
           if voyage == nil {
-            Button("Add photos") { save(workingCopyOnly: false, addPhotos: true) }
+            Button("Add photos", action: actions.save(addPhotos: true))
               .disabled(draft.saving).frame(maxWidth: .infinity, minHeight: 44)
               .buttonStyle(.borderedProminent)
           }
           Button(
             voyage == nil
               ? "Save draft and close"
-              : publicationArmed ? "Save working copy on this iPhone" : "Save changes"
-          ) { save(workingCopyOnly: publicationArmed) }
+              : publicationArmed ? "Save working copy on this iPhone" : "Save changes",
+            action: actions.save(workingCopyOnly: publicationArmed)
+          )
           .disabled(draft.saving).frame(maxWidth: .infinity, minHeight: 44).buttonStyle(
             .borderedProminent
           )
@@ -103,27 +100,23 @@ struct VoyageEditor: View {
       .navigationBarTitleDisplayMode(.inline)
       .toolbar {
         ToolbarItem(placement: .cancellationAction) {
-          Button(voyage == nil ? "Close" : "Cancel") {
-            if draft.dirty { closeConfirmation = true } else { dismiss() }
-          }
+          Button(voyage == nil ? "Close" : "Cancel", action: actions.close)
         }
       }
       .confirmationDialog(
         voyage == nil ? "Keep this draft?" : "Discard these edits?",
-        isPresented: $closeConfirmation,
+        isPresented: $draft.closeConfirmation,
         titleVisibility: .visible
       ) {
         if voyage == nil {
-          Button("Keep draft") {
-            Task {
-              if await draft.keep(model) { dismiss() }
-            }
-          }
+          Button("Keep draft", action: actions.keep)
         }
-        Button(voyage == nil ? "Discard draft" : "Discard edits", role: .destructive) {
-          Task { if await draft.discard(model) { dismiss() } }
-        }
-        Button("Continue editing", role: .cancel) {}
+        Button(
+          voyage == nil ? "Discard draft" : "Discard edits",
+          role: .destructive,
+          action: actions.discard
+        )
+        Button("Continue editing", role: .cancel, action: actions.continueEditing)
       }
     }
     .sheet(isPresented: $draft.showingPrecision) {
@@ -131,10 +124,9 @@ struct VoyageEditor: View {
         initial: draft.fields.granularity,
         coordinate: voyage.flatMap { saved in
           model.workspace?.photos(for: saved.id).compactMap(\.coordinate).first
-        }
-      ) {
-        draft.fields.granularity = $0
-      }
+        },
+        confirm: draft.choosePrecision
+      )
     }
     .interactiveDismissDisabled(draft.dirty)
     .onAppear {
@@ -146,9 +138,7 @@ struct VoyageEditor: View {
       registerNavigationSave()
       draft.schedulePersistence(model)
     }
-    .onChange(of: scenePhase) { _, phase in
-      if phase != .active { draft.flush(model) }
-    }
+    .onChange(of: scenePhase, actions.phaseChanged)
     .onDisappear {
       router.beforeNavigation = nil
       draft.disappear(model)
@@ -161,17 +151,45 @@ struct VoyageEditor: View {
       dismiss()
     }
   }
+}
 
-  private func save(workingCopyOnly: Bool, addPhotos: Bool = false) {
-    Task {
-      if await draft.save(
-        model,
-        router: router,
-        workingCopyOnly: workingCopyOnly,
-        addPhotos: addPhotos
-      ) {
-        dismiss()
-        await model.sync()
+@MainActor
+struct VoyageEditorActions {
+  let draft: VoyageDraft
+  let model: AppModel
+  let router: SceneRouter
+  let dismiss: () -> Void
+
+  func phaseChanged(_ previous: ScenePhase, _ phase: ScenePhase) {
+    if phase != .active { draft.flush(model) }
+  }
+
+  func close() {
+    if draft.dirty { draft.closeConfirmation = true } else { dismiss() }
+  }
+
+  func continueEditing() { draft.closeConfirmation = false }
+
+  func keep() {
+    Task { if await draft.keep(model) { dismiss() } }
+  }
+
+  func discard() {
+    Task { if await draft.discard(model) { dismiss() } }
+  }
+
+  func save(workingCopyOnly: Bool = false, addPhotos: Bool = false) -> () -> Void {
+    {
+      Task {
+        if await draft.save(
+          model,
+          router: router,
+          workingCopyOnly: workingCopyOnly,
+          addPhotos: addPhotos
+        ) {
+          dismiss()
+          await model.sync()
+        }
       }
     }
   }
@@ -182,6 +200,15 @@ struct VoyageEditor: View {
 final class VoyageDraft {
   var fields = VoyageFields()
   var showingPrecision = false
+  var closeConfirmation = false
+  var descriptionText: String {
+    get { fields.description ?? "" }
+    set { fields.description = newValue }
+  }
+
+  func showPrecision() { showingPrecision = true }
+  func choosePrecision(_ precision: Granularity) { fields.granularity = precision }
+
   private(set) var fieldError: String?
   private(set) var saving = false
   private var original: VoyageFields?

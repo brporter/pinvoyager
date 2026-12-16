@@ -140,9 +140,9 @@ struct DiscoveryMapView: View {
                 "\(cluster.count) photographs",
                 coordinate: cluster.coordinate.mapCoordinate
               ) {
-                Button {
-                  map.activate(cluster, width: geometry.size.width, router: router)
-                } label: {
+                Button(
+                  action: map.activation(for: cluster, width: geometry.size.width, router: router)
+                ) {
                   Label("\(cluster.count)", systemImage: "mappin.circle.fill").padding(8)
                     .background(Design.pin, in: Capsule()).foregroundStyle(.white)
                 }.accessibilityLabel(
@@ -159,7 +159,7 @@ struct DiscoveryMapView: View {
           }
           if map.truncated { Text("Zoom in to see more photographs").font(.footnote).padding(8) }
           if let error = map.error {
-            ErrorNotice(message: error) { map.requestKey = UUID().uuidString }
+            ErrorNotice(message: error, retry: map.retry)
           }
           List(map.visibleVoyages(for: model.publicAccess)) { voyage in
             NavigationLink(voyage.title, value: SceneDestination.voyage(voyage.id))
@@ -178,12 +178,11 @@ struct DiscoveryMapView: View {
     .sheet(item: $map.selectedCluster) { cluster in
       NavigationStack {
         List(cluster.voyages) { voyage in
-          Button(voyage.title) {
-            map.open(voyage, router: router)
-          }.accessibilityIdentifier("discovery.cluster-voyage.\(voyage.id)")
+          Button(voyage.title, action: map.openAction(voyage, router: router))
+            .accessibilityIdentifier("discovery.cluster-voyage.\(voyage.id)")
         }
         .navigationTitle("Voyages at this location").toolbar {
-          Button("Close") { map.selectedCluster = nil }
+          Button("Close", action: map.closeCluster)
         }
       }.presentationDetents([.medium, .large])
     }
@@ -223,8 +222,20 @@ final class DiscoveryMapPresentation {
       "\(region.center.latitude),\(region.center.longitude),\(region.span.longitudeDelta)"
   }
 
+  func retry() { requestKey = UUID().uuidString }
+
+  func closeCluster() { selectedCluster = nil }
+
+  func activation(for cluster: DiscoveryCluster, width: Double, router: SceneRouter) -> () -> Void {
+    { self.activate(cluster, width: width, router: router) }
+  }
+
+  func openAction(_ voyage: ClusterVoyage, router: SceneRouter) -> () -> Void {
+    { self.open(voyage, router: router) }
+  }
+
   func open(_ voyage: ClusterVoyage, router: SceneRouter) {
-    selectedCluster = nil
+    closeCluster()
     router.discoverPath.append(.voyage(voyage.id))
   }
 

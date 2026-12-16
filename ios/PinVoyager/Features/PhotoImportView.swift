@@ -23,11 +23,20 @@ struct SelectedPhotoFile: Transferable {
 }
 
 struct PickerPhotoSource: PhotoAcquiring {
-  let item: PhotosPickerItem
   let filename: String
+  let load: @Sendable () async throws -> SelectedPhotoFile?
+
+  init(filename: String, load: @escaping @Sendable () async throws -> SelectedPhotoFile?) {
+    self.filename = filename
+    self.load = load
+  }
+
+  init(item: PhotosPickerItem, filename: String) {
+    self.init(filename: filename) { try await item.loadTransferable(type: SelectedPhotoFile.self) }
+  }
 
   func acquire() async throws -> URL {
-    guard let file = try await item.loadTransferable(type: SelectedPhotoFile.self) else {
+    guard let file = try await load() else {
       throw FileVaultError.missingSource
     }
     return file.url
@@ -44,19 +53,14 @@ struct PhotoImportView: View {
   let voyage: LocalVoyage
 
   @State
-  private var selection: [PhotosPickerItem] = []
-
-  @State
   var batch = VoyagePhotoImport()
 
   private var preparing: Bool { batch.presentation?.preparing == true }
 
-  @State
-  private var camera = false
-
   var body: some View {
     @Bindable
     var batch = batch
+    let actions = PhotoImportActions(batch: batch, voyage: voyage, model: model)
     NavigationStack {
       List {
         Section {
@@ -71,7 +75,7 @@ struct PhotoImportView: View {
               .disabled(preparing)
           }
           PhotosPicker(
-            selection: $selection,
+            selection: $batch.selection,
             maxSelectionCount: 100,
             selectionBehavior: .ordered,
             matching: .images,
@@ -79,16 +83,16 @@ struct PhotoImportView: View {
           ) {
             Label("Choose photos", systemImage: "photo.on.rectangle.angled")
           }.disabled(preparing || (voyage.confirmedPublished && !batch.publicConsent))
-          Button("Take photo", systemImage: "camera") { camera = true }.disabled(
+          Button("Take photo", systemImage: "camera", action: batch.takePhoto).disabled(
             preparing || (voyage.confirmedPublished && !batch.publicConsent)
           )
         }
-        if preparing {
+        if let presentation = batch.presentation, presentation.preparing {
           Section {
-            ProgressView(batch.presentation?.progress ?? "Saving selected photographs")
-            Button("Stop importing remaining photos", role: .destructive) {
-              Task { await batch.presentation?.stop() }
-            }
+            ProgressView(
+              presentation.progress.isEmpty ? "Saving selected photographs" : presentation.progress
+            )
+            Button("Stop importing remaining photos", role: .destructive, action: batch.stop)
           }
         }
         ForEach(Array((batch.presentation?.failures ?? []).enumerated()), id: \.offset) {
@@ -109,23 +113,35 @@ struct PhotoImportView: View {
         }
       }
       .navigationTitle("Add photos")
-      .toolbar { Button("Close") { dismiss() }.disabled(preparing) }
-      .onChange(of: selection) { _, items in Task { await importSelection(items) } }
-      .fullScreenCover(isPresented: $camera) {
-        CameraView(controller: model.makeCamera()) { url in
-          try await batch.saveImportedFile(url, voyage: voyage, model: model)
-        }
+      .toolbar { Button("Close", action: dismiss.callAsFunction).disabled(preparing) }
+      .onChange(of: batch.selection, actions.selectionChanged)
+      .fullScreenCover(isPresented: $batch.camera) {
+        CameraView(controller: model.makeCamera(), usePhoto: actions.usePhoto)
       }
     }.interactiveDismissDisabled(preparing)
   }
+}
 
-  private func importSelection(_ items: [PhotosPickerItem]) async {
-    let sources = items.enumerated().map {
-      PickerPhotoSource(item: $0.element, filename: "Photo \($0.offset + 1)")
-    }
-    if await batch.importSelection(sources, voyage: voyage, model: model) {
-      selection = []
-      await model.sync()
+@MainActor
+struct PhotoImportActions {
+  let batch: VoyagePhotoImport
+  let voyage: LocalVoyage
+  let model: AppModel
+
+  func usePhoto(_ url: URL) async throws {
+    try await batch.saveImportedFile(url, voyage: voyage, model: model)
+  }
+
+  func selectionChanged(_ previous: [PhotosPickerItem], _ items: [PhotosPickerItem]) {
+    guard !items.isEmpty else { return }
+    Task {
+      let sources = items.enumerated().map {
+        PickerPhotoSource(item: $0.element, filename: "Photo \($0.offset + 1)")
+      }
+      if await batch.importSelection(sources, voyage: voyage, model: model) {
+        batch.selection = []
+        await model.sync()
+      }
     }
   }
 }
@@ -134,8 +150,17 @@ struct PhotoImportView: View {
 @Observable
 final class VoyagePhotoImport {
   private(set) var presentation: PhotoImportPresentation?
+  var selection: [PhotosPickerItem] = []
+  var camera = false
   var publicConsent = false
   var cellularException = false
+
+  func takePhoto() { camera = true }
+
+  func stop() {
+    guard let presentation else { return }
+    Task { await presentation.stop() }
+  }
 
   func importSelection(
     _ sources: [any PhotoAcquiring],

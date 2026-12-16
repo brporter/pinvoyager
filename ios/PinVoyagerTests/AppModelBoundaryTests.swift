@@ -225,3 +225,38 @@ extension AppModelBoundaryTests {
     XCTAssertEqual(requests.map { $0.url?.path }, ["/auth/native/logout"])
   }
 }
+
+extension AppModelBoundaryTests {
+  func testBlockRefreshKeepsUnblockedVoyagesVisible() async throws {
+    let body = try Data(
+      contentsOf: Fixtures.directory("api").appendingPathComponent("voyage_list.json")
+    )
+    let page = try APIJSON.decoder().decode(VoyagePage.self, from: body)
+    XCTAssertFalse(page.voyages.isEmpty)
+    let model = try await app(state: unlockedWorkspace()) { _ in
+      StubHTTP([response(200, #"{"user_ids":[]}"#)])
+    }
+    model.discover = page.voyages
+    await model.reconcileBlocks()
+    XCTAssertNil(model.error)
+    XCTAssertEqual(model.discover.map(\.id), page.voyages.map(\.id))
+  }
+
+  func testSyncReportsRemovedWorkspaceAndRecoversAfterRestore() async throws {
+    let state = unlockedWorkspace()
+    let model = try await app(state: state) { _ in StubHTTP([]) }
+    model.capabilities = try APIJSON.decoder().decode(
+      ClientCapabilities.self,
+      from: Data(
+        contentsOf: Fixtures.directory("api").appendingPathComponent("native_capabilities.json")
+      )
+    )
+    try await model.store.remove(accountId: state.account.id)
+    await model.sync()
+    XCTAssertNotNil(model.error)
+    XCTAssertFalse(model.syncing)
+    try await model.store.insert(state)
+    await model.reloadWorkspace()
+    XCTAssertEqual(model.workspace?.account.id, state.account.id)
+  }
+}

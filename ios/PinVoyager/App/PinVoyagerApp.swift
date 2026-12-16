@@ -18,13 +18,11 @@ struct PinVoyagerApp: App {
       StartupView(bootstrap: bootstrap)
         .task { await bootstrap.start() }
         .onChange(of: phase) { _, phase in
-          guard !AppBootstrap.isUITesting else { return }
-          if phase == .active {
-            Task {
-              await bootstrap.model?.activate()
-            }
-          }
-          if phase == .background { delegate.schedulePreparation() }
+          bootstrap.transition(
+            to: phase,
+            testing: AppBootstrap.isUITesting,
+            prepare: delegate.schedulePreparation
+          )
         }
     }
   }
@@ -32,6 +30,10 @@ struct PinVoyagerApp: App {
 
 struct StartupView: View {
   let bootstrap: AppBootstrap
+
+  func retry() {
+    Task { await bootstrap.start() }
+  }
 
   var body: some View {
     Group {
@@ -46,7 +48,7 @@ struct StartupView: View {
         } description: {
           Text(error)
         } actions: {
-          Button("Try again") { Task { await bootstrap.start() } }
+          Button("Try again", action: retry)
           ShareLink("Export recoverable local files", item: AppBootstrap.directory)
         }
       } else {
@@ -80,6 +82,12 @@ final class AppBootstrap {
 
   nonisolated static var directory: URL {
     URL.applicationSupportDirectory.appendingPathComponent("PinVoyager", isDirectory: true)
+  }
+
+  func transition(to phase: ScenePhase, testing: Bool, prepare: () -> Void) {
+    guard !testing else { return }
+    if phase == .active { Task { await model?.activate() } }
+    if phase == .background { prepare() }
   }
 
   func start() async {

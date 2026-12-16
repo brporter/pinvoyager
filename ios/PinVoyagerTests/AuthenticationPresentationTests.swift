@@ -468,3 +468,47 @@ extension AuthenticationPresentationTests {
     }
   }
 }
+
+extension AuthenticationPresentationTests {
+  func testSystemFactoriesPrepareSessionsWithoutStartingSignIn() throws {
+    let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 480))
+    let provider = BrowserAuthentication(anchor: { window })
+    let url = try XCTUnwrap(URL(string: "https://example.invalid/auth"))
+    let browser = BrowserAuthentication.systemFactory(url, provider) { _, _ in
+      XCTFail("A prepared session should not open the browser")
+    }
+    let session = try XCTUnwrap(browser as? ASWebAuthenticationSession)
+    XCTAssertTrue(session.presentationContextProvider === provider)
+    XCTAssertTrue(provider.presentationAnchor(for: session) === window)
+
+    let request = ASAuthorizationAppleIDProvider().createRequest()
+    let controller = try XCTUnwrap(
+      SystemAppleAuthorization.systemFactory(request) as? ASAuthorizationController
+    )
+    XCTAssertEqual(controller.authorizationRequests.count, 1)
+    XCTAssertTrue(controller.authorizationRequests.first === request)
+    XCTAssertNil(controller.delegate)
+  }
+}
+
+extension AuthenticationPresentationTests {
+  func testAppleSignInRejectsPasswordCredentialCallback() async {
+    let stub = StubAppleController()
+    let native = ASAuthorizationController(authorizationRequests: [
+      ASAuthorizationAppleIDProvider().createRequest()
+    ])
+    let authorization = SystemAppleAuthorization(anchor: { UIWindow() }, factory: { _ in stub })
+    stub.action = { [weak stub] in
+      guard let delegate = stub?.delegate else { return XCTFail() }
+      DeliverPassword(delegate, native)
+    }
+    do {
+      _ = try await authorization.authorize(nonce: "nonce", state: "state")
+      XCTFail("A password cannot authorize Apple sign-in")
+    } catch {
+      guard case AuthenticationError.invalidAttempt = error else {
+        return XCTFail("Unexpected error: \(error)")
+      }
+    }
+  }
+}

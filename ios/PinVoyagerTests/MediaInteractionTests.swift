@@ -92,7 +92,7 @@ final class MediaInteractionTests: XCTestCase {
   func testCameraStartsWhenPresentedAndStopsAfterDismissal() async throws {
     let capture = InteractiveCapture(imageData())
     let location = InteractiveLocation()
-    let camera = CameraController(engine: capture, location: location, permission: { true })
+    let camera = CameraController(engine: capture, location: location, permission: { _ in true })
     let window = try mount(CameraView(controller: camera) { _ in XCTFail("Unexpected import") })
     defer { window.isHidden = true }
     try await waitUntil { await capture.starts > 0 }
@@ -122,7 +122,7 @@ final class MediaInteractionTests: XCTestCase {
       let controller = CameraController(
         engine: InteractiveCapture(bytes),
         location: InteractiveLocation(),
-        permission: { true }
+        permission: { _ in true }
       )
       controller.photo = photo
       controller.working = working
@@ -144,7 +144,7 @@ final class MediaInteractionTests: XCTestCase {
     XCTAssertThrowsError(
       try CameraController.attachLocation(Coordinate(latitude: 92, longitude: 0), to: imageData())
     )
-    let camera = CameraController(permission: { false })
+    let camera = CameraController(permission: { _ in false })
     await camera.start()
     XCTAssertEqual(camera.error, CameraError.permission.localizedDescription)
     camera.photo = Data("unknown format".utf8)
@@ -237,5 +237,71 @@ final class MediaInteractionTests: XCTestCase {
     await Task.yield()
     let offlineRequests = await transport.requests
     XCTAssertEqual(offlineRequests.count, 1)
+  }
+}
+
+extension MediaInteractionTests {
+  func testPreviewRejectsAStaleAccountAfterReadingTheFile() async throws {
+    let model = try model(StubHTTP([]))
+    let state = workspaceWithPhotos()
+    let vault = try XCTUnwrap(model.vault)
+    let path = "previews/thumbnail.png"
+    try await vault.write(imageData(), relativePath: path, accountId: state.account.id)
+    model.workspace = state
+    model.activeAccountId = state.account.id
+    let loaded = try await LocalPhotoImage.load(
+      path,
+      accountId: state.account.id,
+      vault: vault,
+      model: model
+    )
+    let image = try XCTUnwrap(loaded)
+    let thumbnail = LocalPhotoImage(photo: state.photos[0])
+    let renderer = ImageRenderer(
+      content: thumbnail.content(image, model: model).frame(width: 24, height: 16)
+    )
+    XCTAssertEqual(renderer.uiImage?.size, CGSize(width: 24, height: 16))
+
+    model.activeAccountId = UUID()
+    let stale = try await LocalPhotoImage.load(
+      path,
+      accountId: state.account.id,
+      vault: vault,
+      model: model
+    )
+    XCTAssertNil(stale)
+  }
+
+  func testZoomRequestsMissingFullSizeCopyOnlyOnce() async throws {
+    let model = try model(StubHTTP([]))
+    var state = workspaceWithPhotos(remote: true)
+    let path = "downloads/display.png"
+    state.photos[0].source = nil
+    state.photos[0].offlineCopy = OfflinePhotoCopy(
+      revision: "7",
+      variants: ["display": path],
+      byteCount: 2
+    )
+    let vault = try XCTUnwrap(model.vault)
+    try await vault.write(imageData(), relativePath: path, accountId: state.account.id)
+    model.activeAccountId = state.account.id
+    model.workspace = state
+    let window = try mount(
+      LocalPhotoImage(photo: state.photos[0], fullSize: true, selected: false).environment(model)
+    )
+    defer { window.isHidden = true }
+    try await waitUntil { self.zoomView(in: window) != nil }
+    let scroll = try XCTUnwrap(zoomView(in: window))
+    let coordinator = try XCTUnwrap(scroll.delegate as? ZoomablePhoto.Coordinator)
+    scroll.layoutIfNeeded()
+    scroll.setZoomScale(2, animated: false)
+    coordinator.scrollViewDidZoom(scroll)
+    // The store has no account, so the requested download cannot continue.
+    try await waitUntil { model.error != nil }
+    XCTAssertTrue(model.downloadingPhotos.isEmpty)
+    model.error = nil
+    coordinator.scrollViewDidZoom(scroll)
+    await Task.yield()
+    XCTAssertNil(model.error)
   }
 }

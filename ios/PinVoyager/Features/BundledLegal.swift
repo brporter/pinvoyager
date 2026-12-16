@@ -26,33 +26,43 @@ struct BundledLegalView: View {
   let id: String
 
   @State
-  private var document: LegalDocument?
+  private var presentation = LegalPresentation()
 
-  @State
-  private var error: String?
+  init(id: String, presentation: LegalPresentation = LegalPresentation()) {
+    self.id = id
+    _presentation = State(initialValue: presentation)
+  }
 
   var body: some View {
     ScrollView {
-      if let document {
+      if let document = presentation.document {
         VStack(alignment: .leading, spacing: 16) {
           Text("Bundled revision: \(document.revision)").font(.caption)
           Text(document.text).textSelection(.enabled)
           Link("View latest website version", destination: model.webOrigin.url(path: [id]))
         }.padding()
-      } else if let error {
+      } else if let error = presentation.error {
         ErrorNotice(message: error)
       } else {
         ProgressView("Opening saved document")
       }
-    }.navigationTitle(document?.title ?? "Legal")
-      .task {
-        do {
-          guard let document = try await BundledLegal.documents().first(where: { $0.id == id })
-          else {
-            throw CocoaError(.fileNoSuchFile)
-          }
-          self.document = document
-        } catch { self.error = error.localizedDescription }
+    }.navigationTitle(presentation.document?.title ?? "Legal")
+      .task { await presentation.load(id: id) }
+  }
+}
+
+@MainActor
+@Observable
+final class LegalPresentation {
+  private(set) var document: LegalDocument?
+  private(set) var error: String?
+  func load(id: String) async {
+    do {
+      guard let document = try await BundledLegal.documents().first(where: { $0.id == id })
+      else {
+        throw CocoaError(.fileNoSuchFile)
       }
+      self.document = document
+    } catch { self.error = error.localizedDescription }
   }
 }

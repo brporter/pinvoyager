@@ -372,8 +372,10 @@ extension RemoteVoyageViewTests {
     let app = try await makeSettingsApp(unlockedWorkspace(), replies: [response(404, "{}"), data])
     app.network = .wifi(constrained: false)
     let content = RemoteVoyagePresentation()
+    let buttons = FeatureButtons()
     let window = try hostFeature(
-      RemoteVoyageView(id: voyage.id, presentation: content).environment(\.scenePhase, .active),
+      RemoteVoyageView(id: voyage.id, presentation: content).environment(\.scenePhase, .active)
+        .buttonStyle(FeatureButtons.Style(buttons: buttons)),
       app: app,
       router: SceneRouter()
     )
@@ -381,7 +383,8 @@ extension RemoteVoyageViewTests {
     try await awaitFeature { content.error != nil }
     XCTAssertNil(content.voyage)
     XCTAssertNil(content.loadedAccess)
-    await content.load(id: voyage.id, model: app)
+    try await buttons.pressLast()
+    try await awaitFeature { content.voyage != nil }
     XCTAssertEqual(content.voyage?.id, voyage.id)
     XCTAssertEqual(content.loadedAccess, app.publicAccess)
     XCTAssertNil(content.error)
@@ -442,5 +445,114 @@ extension RemoteVoyageViewTests {
     let removed = ReportView(voyageId: voyage.id, title: nil, photoId: photo.id)
     XCTAssertEqual(removed.target, photoReport.target)
     XCTAssertEqual(removed.subject, "Photograph in this voyage")
+  }
+}
+
+extension RemoteVoyageViewTests {
+  func testGalleryControlsUseSelectedMetadataAndOnlyExposeReportsToVisitors() throws {
+    let voyage = try APIJSON.decoder().decode(RemoteVoyage.self, from: reply().body)
+    let placed = try XCTUnwrap(voyage.photos.first { $0.placed })
+    let unplaced = try XCTUnwrap(voyage.photos.first { !$0.placed })
+    let content = RemoteVoyagePresentation()
+    content.voyage = voyage
+    content.open(placed.id, in: voyage)
+    let selection = try XCTUnwrap(content.gallery)
+    let owner = RemoteGallery(selection: selection, content: content, viewer: voyage.ownerId)
+      .gallery(accountId: voyage.ownerId)
+    XCTAssertNil(owner.report)
+    XCTAssertEqual(owner.information(placed.id)?.photo.id, placed.id)
+    XCTAssertNil(owner.information(UUID()))
+    XCTAssertTrue(owner.canShowOnMap(placed.id))
+    XCTAssertFalse(owner.canShowOnMap(unplaced.id))
+    XCTAssertFalse(owner.canShowOnMap(UUID()))
+    owner.showOnMap?(placed.id)
+    XCTAssertEqual(content.mode, "Map")
+    XCTAssertEqual(content.selectedMapPhoto, placed.id)
+    let visitor = RemoteGallery(selection: selection, content: content, viewer: nil).gallery(
+      accountId: nil
+    )
+    let report = try XCTUnwrap(visitor.report)
+    report(unplaced.id)
+    XCTAssertEqual(content.reportingPhoto, unplaced.id)
+    XCTAssertFalse(content.reporting)
+    XCTAssertEqual(content.galleryDismissed(), placed.id)
+    XCTAssertTrue(content.reporting)
+  }
+
+  func testProfileRetryAfterFailureLoadsOnlyCurrentAccess() async throws {
+    let data = try reply("public_profile")
+    let app = try await makeSettingsApp(unlockedWorkspace(), replies: [response(503, "{}"), data])
+    app.network = .wifi(constrained: false)
+    let profile = ProfilePresentation(identifier: "fixture-owner", client: app.client)
+    let buttons = FeatureButtons()
+    let view = ProfileView(identifier: "fixture-owner", presentation: profile).buttonStyle(
+      FeatureButtons.Style(buttons: buttons)
+    )
+    let window = try hostFeature(view, app: app, router: SceneRouter())
+    defer { window.isHidden = true }
+    try await awaitFeature { profile.error != nil }
+    XCTAssertNil(profile.profile)
+    try await buttons.pressLast()
+    try await awaitFeature { profile.profile != nil }
+    XCTAssertEqual(profile.loadedAccess, app.publicAccess)
+    XCTAssertEqual(profile.voyages.count, 1)
+    XCTAssertNil(profile.error)
+  }
+
+  func testPublicProfileLoadsAnotherPageFromItsCursor() async throws {
+    let data = try reply("public_profile")
+    let profilePage = try APIJSON.decoder().decode(PublicProfile.self, from: data.body)
+    let first = response(
+      200,
+      "{\"user\":{\"id\":\"\(profilePage.user.id)\"},\"voyages\":[],\"next_before\":\"older\"}"
+    )
+    let app = try await makeSettingsApp(unlockedWorkspace(), replies: [first, data])
+    app.network = .wifi(constrained: false)
+    let profile = ProfilePresentation(identifier: "fixture-owner", client: app.client)
+    let buttons = FeatureButtons()
+    let view = ProfileView(identifier: "fixture-owner", presentation: profile).buttonStyle(
+      FeatureButtons.Style(buttons: buttons)
+    )
+    let window = try hostFeature(view, app: app, router: SceneRouter())
+    defer { window.isHidden = true }
+    try await awaitFeature { profile.cursor != nil }
+    XCTAssertTrue(profile.voyages.isEmpty)
+    try await buttons.pressLast()
+    try await awaitFeature { !profile.voyages.isEmpty }
+    XCTAssertNil(profile.cursor)
+    XCTAssertNil(profile.error)
+    XCTAssertEqual(profile.voyages.map(\.id), profilePage.voyages.map(\.id))
+  }
+}
+
+extension RemoteVoyageViewTests {
+  func testRemoteMapAndGridOpenDifferentGallerySelections() throws {
+    let voyage = try APIJSON.decoder().decode(RemoteVoyage.self, from: reply().body)
+    let content = RemoteVoyagePresentation()
+    content.voyage = voyage
+    let placed = voyage.photos.filter { $0.coordinate != nil }.map(\.id)
+    let selected = try XCTUnwrap(placed.first)
+    content.selectedMapPhoto = selected
+    let map = VoyageMapView(voyage: voyage, content: content)
+    XCTAssertEqual(map.selectedPhotoId, selected)
+    XCTAssertEqual(map.pins.map(\.id), placed)
+    map.select([selected, selected])
+    XCTAssertEqual(content.gallery?.photos.map(\.id), [selected])
+    XCTAssertEqual(content.gallery?.members, [selected])
+    let openPhoto = content.openPhotoAction(selected, in: voyage)
+    openPhoto()
+    XCTAssertEqual(content.gallery?.photos.map(\.id), voyage.photos.map(\.id))
+    XCTAssertNil(content.gallery?.members)
+    XCTAssertEqual(content.gallery?.selectedId, selected)
+  }
+
+  func testBlockActionRedirectsGuestWithoutChangingWorkspace() async throws {
+    let app = try guestApp(StubHTTP([]))
+    let router = SceneRouter()
+    let block = app.blockTravelerAction(UUID(), router: router)
+    block()
+    try await awaitFeature { router.showingSignIn }
+    XCTAssertTrue(app.publicAccess.blocked.isEmpty)
+    XCTAssertNil(app.workspace)
   }
 }

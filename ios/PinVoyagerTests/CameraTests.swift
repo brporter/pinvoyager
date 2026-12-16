@@ -52,7 +52,10 @@ final class CameraTests: XCTestCase {
     let controller = CameraController(
       engine: engine,
       location: CameraLocationStub(),
-      permission: { false }
+      permission: { type in
+        XCTAssertEqual(type, .video)
+        return false
+      }
     )
     await controller.start()
     XCTAssertEqual(controller.error, CameraError.permission.localizedDescription)
@@ -61,7 +64,7 @@ final class CameraTests: XCTestCase {
     let allowed = CameraController(
       engine: engine,
       location: CameraLocationStub(),
-      permission: { true }
+      permission: { _ in true }
     )
     await engine.setFailure(true)
     await allowed.start()
@@ -93,7 +96,11 @@ final class CameraTests: XCTestCase {
         verticalAccuracy: -1,
         timestamp: Date().addingTimeInterval(-age)
       )
-      let controller = CameraController(engine: engine, location: location, permission: { true })
+      let controller = CameraController(
+        engine: engine,
+        location: location,
+        permission: { _ in true }
+      )
       await controller.start()
       controller.includeLocation = true
       controller.updateLocation()
@@ -142,7 +149,7 @@ extension CameraTests {
     let controller = CameraController(
       engine: CaptureStub(bytes: bytes),
       location: CameraLocationStub(),
-      permission: { true }
+      permission: { _ in true }
     )
     controller.photo = bytes
     let started = expectation(

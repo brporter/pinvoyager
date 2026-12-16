@@ -29,12 +29,12 @@ final class VoyageRenderingTests: XCTestCase {
     let selection = gallery.selection
     let oldPage = gallery.zoom(for: first)
     let nextPage = gallery.zoom(for: next)
-    oldPage.wrappedValue = true
+    oldPage.updateGalleryZoom(true)
     XCTAssertTrue(oldPage.wrappedValue)
     XCTAssertFalse(nextPage.wrappedValue)
     selection.wrappedValue = next
     XCTAssertFalse(gallery.zoomed)
-    oldPage.wrappedValue = true
+    oldPage.updateGalleryZoom(true)
     XCTAssertFalse(gallery.zoomed)
     nextPage.wrappedValue = true
     selection.wrappedValue = nil
@@ -60,6 +60,7 @@ final class VoyageRenderingTests: XCTestCase {
     render(LocalVoyageView(id: voyage.id), app: app)
     render(LocalVoyageView(id: UUID()), app: app)
     render(PhotoImportView(voyage: voyage), app: app)
+    render(ManagePhotosView(voyage: voyage), app: app)
     for photo in state.photos {
       render(OwnerPhotoInformation(photo: photo), app: app)
       render(
@@ -114,6 +115,7 @@ final class VoyageRenderingTests: XCTestCase {
     draft.fields.granularity = .exact
     render(VoyageEditor(voyage: voyage, draft: draft), app: app)
     render(VoyageEditor(), app: app)
+    render(ManagePhotosView(voyage: voyage), app: app)
     render(LocalVoyageView(id: voyage.id), app: app)
     XCTAssertEqual(app.workspace?.publicationIntents.first?.id, intent.id)
     XCTAssertEqual(app.workspace?.voyages.first?.fields, voyage.fields)
@@ -132,5 +134,101 @@ final class VoyageRenderingTests: XCTestCase {
       render(VoyageMapView(pins: [pin], selectedPhotoId: id) { selected = $0 }, app: app)
     }
     XCTAssertTrue(selected.isEmpty)
+  }
+}
+
+extension VoyageRenderingTests {
+  func testGalleryActionsDeliverSelectedPhotoBeforeDismissing() {
+    let ids = [UUID(), UUID(), UUID()]
+    let navigation = GalleryNavigation(ids: ids, selectedId: UUID())
+    XCTAssertEqual(navigation.selectedId, ids.first)
+    navigation.next()
+    XCTAssertEqual(navigation.selectedId, ids[1])
+    navigation.previous()
+    XCTAssertEqual(navigation.selectedId, ids[0])
+    navigation.thumbnailAction(ids[2])()
+    XCTAssertEqual(navigation.selectedId, ids[2])
+    navigation.showInformation()
+    XCTAssertTrue(navigation.showingInformation)
+    var received: UUID?
+    var dismissed = false
+    let showOnMap = navigation.informationAction(ids[2]) { id in
+      XCTAssertFalse(navigation.showingInformation)
+      received = id
+    } dismiss: {
+      XCTAssertEqual(received, ids[2])
+      dismissed = true
+    }
+    XCTAssertNil(received)
+    showOnMap()
+    XCTAssertTrue(dismissed)
+  }
+}
+
+extension VoyageRenderingTests {
+  func testMapOpensOnlyTheTappedClusterAndFitsExactCoordinates() async throws {
+    let first = MapPhotoPin(id: UUID(), coordinate: Coordinate(latitude: 32, longitude: 42))
+    let second = MapPhotoPin(id: UUID(), coordinate: first.coordinate)
+    let other = MapPhotoPin(
+      id: UUID(),
+      coordinate: Coordinate(latitude: 30, longitude: 50, precisionM: 1_000)
+    )
+    var opened: [UUID] = []
+    let map = VoyageMapView(pins: [first, second, other], selectedPhotoId: second.id) {
+      opened = $0
+    }
+    let clusters = MapGeometry.cluster(map.pins, zoom: 10)
+    let combined = try XCTUnwrap(clusters.first { $0.members.contains(first.id) })
+    let isolated = try XCTUnwrap(clusters.first { $0.members.contains(other.id) })
+    XCTAssertTrue(map.isSelected(combined))
+    XCTAssertFalse(map.isSelected(isolated))
+    _ = map.annotation(for: isolated)
+    _ = map.annotation(for: combined)
+    let app = try await makeSettingsApp(unlockedWorkspace())
+    app.network = .wifi(constrained: false)
+    let window = try hostFeature(map, app: app, router: SceneRouter())
+    defer { window.isHidden = true; window.rootViewController = nil }
+    window.layoutIfNeeded()
+    await Task.yield()
+    XCTAssertTrue(opened.isEmpty)
+    map.open(combined)()
+    XCTAssertEqual(opened, [first.id, second.id])
+    map.open(isolated)()
+    XCTAssertEqual(opened, [other.id])
+    let exact = VoyageMapView(pins: [first]) { _ in XCTFail("Unexpected selection") }
+    XCTAssertFalse(exact.isSelected(combined))
+    let fitted = try XCTUnwrap(exact.fittedRegion)
+    XCTAssertEqual(fitted.span.latitudeDelta, 0.01, accuracy: 0.0001)
+  }
+}
+
+extension VoyageRenderingTests {
+  func testAccessLossClearsPhotoListsWithoutMutatingTheStoredVoyage() async throws {
+    let state = workspaceWithPhotos(remote: true)
+    let app = try await makeSettingsApp(state)
+    let voyage = state.voyages[0]
+    let management = PhotoManagement()
+    let actions = PhotoManagementActions(management: management, voyage: voyage, model: app)
+    XCTAssertEqual(actions.photos.count, 3)
+    app.workspace = nil
+    app.activeAccountId = nil
+    render(ManagePhotosView(voyage: voyage, management: management), app: app)
+    render(PhotoImportView(voyage: voyage), app: app)
+    render(OwnerGallery(voyageId: voyage.id, selectedId: state.photos[0].id), app: app)
+    XCTAssertTrue(actions.photos.isEmpty)
+    let saved = try await app.store.read(accountId: voyage.ownerId)
+    XCTAssertEqual(saved.photos(for: voyage.id), state.photos)
+  }
+
+  func testConnectedReviewAndDownloadOptionsNeverSubmitWithoutAButtonPress() async throws {
+    let state = workspaceWithPhotos(remote: true)
+    let voyage = state.voyages[0]
+    let app = try await makeSettingsApp(state)
+    app.network = .wifi(constrained: false)
+    render(LocalVoyageView(id: voyage.id), app: app)
+    render(PublicationReview(voyageId: voyage.id, accepted: true), app: app)
+    XCTAssertTrue(app.downloadingVoyages.isEmpty)
+    XCTAssertTrue(app.workspace?.publicationIntents.isEmpty == true)
+    XCTAssertTrue(app.workspace?.operations.isEmpty == true)
   }
 }

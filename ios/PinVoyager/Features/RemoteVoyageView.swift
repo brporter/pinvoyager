@@ -67,14 +67,7 @@ struct RemoteVoyageView: View {
               Text("Photos").tag("Photos")
             }.pickerStyle(.segmented)
             if content.mode == "Map" {
-              VoyageMapView(
-                pins: voyage.photos.compactMap { photo in
-                  photo.coordinate.map { MapPhotoPin(id: photo.id, coordinate: $0) }
-                },
-                selectedPhotoId: content.selectedMapPhoto
-              ) { members in
-                content.openCluster(Set(members), in: voyage)
-              }
+              VoyageMapView(voyage: voyage, content: content)
               Text("\(voyage.unplacedCount) without location").font(.subheadline)
             }
             LazyVGrid(
@@ -83,9 +76,7 @@ struct RemoteVoyageView: View {
               spacing: 8
             ) {
               ForEach(voyage.photos) { photo in
-                Button {
-                  content.open(photo.id, in: voyage)
-                } label: {
+                Button(action: content.openPhotoAction(photo.id, in: voyage)) {
                   VStack {
                     if photo.variantStatus == .ready {
                       RemoteImage(path: photo.thumbnailUrl, accountId: model.activeAccountId).frame(
@@ -126,12 +117,12 @@ struct RemoteVoyageView: View {
               destination: model.webOrigin.url(path: ["voyages", voyage.id.uuidString])
             )
             if voyage.ownerId != model.activeAccountId {
-              Button("Report voyage") {
-                content.reportVoyage()
-              }
-              Button("Block traveler", role: .destructive) {
-                Task { await model.blockTraveler(voyage.ownerId, router: router) }
-              }
+              Button("Report voyage", action: content.reportVoyage)
+              Button(
+                "Block traveler",
+                role: .destructive,
+                action: model.blockTravelerAction(voyage.ownerId, router: router)
+              )
             }
           }
         }
@@ -161,18 +152,7 @@ struct RemoteVoyageView: View {
       item: $content.gallery,
       onDismiss: { focusedPhoto = content.galleryDismissed() }
     ) { selection in
-      let report: ((UUID) -> Void)? =
-        voyage?.ownerId != model.activeAccountId
-        ? { id in
-          content.reportPhoto(id)
-        } : nil
-      RemoteGallery(
-        selection: selection,
-        showOnMap: { id in
-          content.showOnMap(id)
-        },
-        report: report
-      )
+      RemoteGallery(selection: selection, content: content, viewer: model.activeAccountId)
     }
     .sheet(isPresented: $content.reporting, onDismiss: router.sheetDismissed) {
       ReportView(voyageId: id, title: voyage?.title, photoId: content.reportingPhoto)
@@ -213,6 +193,10 @@ final class RemoteVoyagePresentation {
     let photos = voyage.photos.filter { members.contains($0.id) }
     galleryAnchor = photos.first?.id
     gallery = GallerySelection(photos: photos, selectedId: photos.first?.id, members: members)
+  }
+
+  func openPhotoAction(_ id: UUID, in voyage: RemoteVoyage) -> () -> Void {
+    { self.open(id, in: voyage) }
   }
 
   func open(_ id: UUID, in voyage: RemoteVoyage) {
@@ -272,7 +256,24 @@ final class RemoteVoyagePresentation {
   }
 }
 
+extension VoyageMapView {
+  init(voyage: RemoteVoyage, content: RemoteVoyagePresentation) {
+    self.init(
+      pins: voyage.photos.compactMap { photo in
+        photo.coordinate.map { MapPhotoPin(id: photo.id, coordinate: $0) }
+      },
+      selectedPhotoId: content.selectedMapPhoto
+    ) { members in
+      content.openCluster(Set(members), in: voyage)
+    }
+  }
+}
+
 extension AppModel {
+  func blockTravelerAction(_ id: UUID, router: SceneRouter) -> () -> Void {
+    { Task { await self.blockTraveler(id, router: router) } }
+  }
+
   func blockTraveler(_ userId: UUID, router: SceneRouter) async {
     guard let accountId = activeAccountId else {
       router.showingSignIn = true
@@ -359,9 +360,11 @@ struct ProfileView: View {
         if let profile = presentation?.profile, profile.user.id != model.activeAccountId {
           Menu("More", systemImage: "ellipsis") {
             Button("Report traveler") { reporting = true }
-            Button("Block traveler", role: .destructive) {
-              Task { await model.blockTraveler(profile.user.id, router: router) }
-            }
+            Button(
+              "Block traveler",
+              role: .destructive,
+              action: model.blockTravelerAction(profile.user.id, router: router)
+            )
           }
         }
       }
@@ -423,6 +426,13 @@ struct RemoteGallery: View {
   var report: ((UUID) -> Void)?
 
   var body: some View {
+    gallery(accountId: model.publicAccess.accountId)
+      .onChange(of: model.publicAccess) { dismiss() }
+  }
+
+  func gallery(
+    accountId: UUID?
+  ) -> PhotoGallery<GalleryImage?, RemoteImage?, RemotePhotoInformation?> {
     PhotoGallery(ids: selection.photos.map(\.id), selectedId: selection.selectedId, report: report)
     { id, selected, zoomed in
       if let photo = selection.photo(id) {
@@ -435,7 +445,7 @@ struct RemoteGallery: View {
       }
     } thumbnail: { id in
       if let photo = selection.photo(id) {
-        RemoteImage(path: photo.thumbnailUrl, accountId: model.publicAccess.accountId)
+        RemoteImage(path: photo.thumbnailUrl, accountId: accountId)
       }
     } information: { id in
       if let photo = selection.photo(id) {
@@ -446,7 +456,23 @@ struct RemoteGallery: View {
     } canShowOnMap: { id in
       selection.photo(id)?.coordinate != nil
     }
-    .onChange(of: model.publicAccess) { dismiss() }
+  }
+}
+
+extension RemoteGallery {
+  init(selection: GallerySelection, content: RemoteVoyagePresentation, viewer: UUID?) {
+    let report: ((UUID) -> Void)? =
+      content.voyage?.ownerId != viewer
+      ? { id in
+        content.reportPhoto(id)
+      } : nil
+    self.init(
+      selection: selection,
+      showOnMap: { id in
+        content.showOnMap(id)
+      },
+      report: report
+    )
   }
 }
 

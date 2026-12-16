@@ -1,3 +1,4 @@
+import PhotosUI
 import PinVoyagerData
 import PinVoyagerDomain
 import SwiftUI
@@ -187,6 +188,30 @@ extension FeatureRenderingTests {
         kind: kind
       )
       render(ConflictResolutionView(operation: operation, draft: draft), model: model)
+      model.network = .wifi(constrained: false)
+      let session = ResolutionSession(draft: draft)
+      let form = ResolutionForm(
+        model: model,
+        operation: operation,
+        session: session,
+        close: { XCTFail() }
+      )
+      XCTAssertFalse(form.disabled)
+      XCTAssertEqual(form.photoName(.website(web)), state.photos[0].filename)
+      XCTAssertEqual(form.photoName(.website(arriving)), "Website photo 1")
+      _ = form.photoOptions.content(.append)
+      if choice == nil {
+        session.draft.makePrivate = nil
+      } else {
+        session.draft.photoReview = nil
+        session.draft.review?.mine.description = nil
+        form.move([0], 3)
+        XCTAssertEqual(session.draft.combined.last, draft.combined.first)
+      }
+      XCTAssertTrue(form.disabled)
+      session.error = "Review failed"
+      render(form, model: model)
+      model.network = .offline
     }
     XCTAssertTrue(model.workspace?.operations.isEmpty == true)
   }
@@ -281,7 +306,15 @@ extension FeatureRenderingTests {
       .displayName, .signInMethods, .blocked, .deletion, .deletionRecovery,
     ]
     for route in routes {
-      render(root.accountDestination(route), model: model)
+      let scene = SceneContent(
+        model: model,
+        router: SceneRouter(),
+        window: WindowContext(),
+        restored: .constant(false),
+        savedRoutes: .constant(Data()),
+        savedAccount: .constant("")
+      )
+      render(scene.accountDestination(route), model: model)
     }
     render(root.environment(\.horizontalSizeClass, .regular), model: model)
     XCTAssertEqual(model.activeAccountId, state.account.id)
@@ -530,7 +563,14 @@ extension FeatureRenderingTests {
     XCTAssertEqual(app.localVoyages.count, 1)
     app.network = .offline
     var dismissed = false
-    await session.recover(model: app, operation: operation) { dismissed = true }?.value
+    let form = ResolutionForm(
+      model: app,
+      operation: operation,
+      session: session,
+      close: { dismissed = true }
+    )
+    form.recover()
+    try await awaitFeature { dismissed }
     XCTAssertTrue(dismissed)
     XCTAssertNil(session.error)
     let copy = try XCTUnwrap(app.localVoyages.first { $0.id != voyage.id })
@@ -539,7 +579,10 @@ extension FeatureRenderingTests {
     XCTAssertEqual(copy.fields, voyage.fields)
     XCTAssertEqual(app.workspace?.operations.first { $0.id == operation.id }?.state, .conflict)
     dismissed = false
-    await session.discard(model: app, operation: operation) { dismissed = true }?.value
+    form.confirmDiscard()
+    XCTAssertTrue(session.discardConfirmation)
+    form.discard()
+    try await awaitFeature { dismissed }
     XCTAssertTrue(dismissed)
     XCTAssertNil(session.error)
     XCTAssertEqual(app.localVoyages.map(\.id), [copy.id])
@@ -556,12 +599,134 @@ extension FeatureRenderingTests {
     XCTAssertNotNil(session.error)
     XCTAssertTrue(session.draft.combined.isEmpty)
     session.error = nil
-    await session.addAgain(original, model: app, publicConsent: false)?.value
+    let operation = OutboxOperation(
+      accountId: state.account.id,
+      generation: state.account.generation,
+      voyageId: original.voyageId,
+      kind: .order([])
+    )
+    let form = ResolutionForm(
+      model: app,
+      operation: operation,
+      session: session,
+      close: { XCTFail() }
+    )
+    form.add(original)()
+    try await awaitFeature { app.workspace?.photos.contains { $0.serverId == nil } == true }
     XCTAssertNil(session.error)
     XCTAssertTrue(session.draft.readded.contains(original.id))
     let copy = try XCTUnwrap(app.workspace?.photos.first { $0.serverId == nil })
     XCTAssertNotEqual(copy.uploadKey, original.uploadKey)
     XCTAssertEqual(copy.source, original.source)
     XCTAssertEqual(session.draft.combined, [.local(copy.id)])
+  }
+}
+
+extension FeatureRenderingTests {
+  func testSavedLegalDocumentsAndMissingPage() async throws {
+    let model = try offlineModel()
+    for id in ["privacy", "absent"] {
+      let state = LegalPresentation()
+      let page = BundledLegalView(id: id, presentation: state)
+      let window = try hostFeature(page, app: model, router: SceneRouter())
+      defer { window.isHidden = true }
+      try await awaitFeature { state.document != nil || state.error != nil }
+      if id == "privacy" {
+        XCTAssertEqual(state.document?.id, id)
+        XCTAssertNil(state.error)
+      } else {
+        XCTAssertNil(state.document)
+        XCTAssertNotNil(state.error)
+      }
+      render(page, model: model)
+    }
+  }
+
+  func testRecoveryRequiresPublicConsentAndResetsFailedSelection() async throws {
+    var state = workspaceWithPhotos(remote: true)
+    state.voyages[0].confirmedPublished = true
+    let model = try offlineModel()
+    let photo = state.photos[0]
+    let recovery = PhotoRecovery()
+    let form = RecoveryForm(
+      model: model,
+      photo: photo,
+      recovery: recovery,
+      close: { XCTFail("No replacement was saved") }
+    )
+    recovery.selected = PhotosPickerItem(itemIdentifier: "unavailable")
+    form.selected(nil, recovery.selected)
+    try await awaitFeature { recovery.selected == nil }
+    try await model.store.insert(state)
+    await model.restore(accountId: state.account.id)
+    XCTAssertTrue(form.disabled)
+    let window = try hostFeature(PhotoRecoveryView(photo: photo), app: model, router: SceneRouter())
+    defer { window.isHidden = true }
+    recovery.publicConsent = true
+    XCTAssertFalse(form.disabled)
+    form.smaller()
+    try await awaitFeature { recovery.error != nil }
+    render(form, model: model)
+  }
+}
+
+extension FeatureRenderingTests {
+  func testOnlineReviewRetainsChoicesAndRequiresReconfirmation() async throws {
+    var state = workspaceWithPhotos(remote: true)
+    let account = state.account.id
+    let voyage = state.voyages[0]
+    let server = try XCTUnwrap(voyage.serverId)
+    var operation = OutboxOperation(
+      accountId: account,
+      generation: state.account.generation,
+      voyageId: voyage.id,
+      kind: .edit(voyage.fields),
+      expectedRevision: "7"
+    )
+    operation.state = .conflict
+    operation.request = MutationRequest(method: "PATCH", path: "/original", revision: "7")
+    state.operations = [operation]
+    var replies = [HTTPResponse]()
+    for revision in ["12", "13", "13"] {
+      let snapshot = conflictSnapshot(account: account, voyage: server, revision: revision, ids: [])
+      let detail = HTTPResponse(status: 200, body: try APIJSON.encode(snapshot.voyage))
+      replies += [detail, response(200, #"{"photos":[],"next_before":null}"#), detail]
+    }
+    let model = try await makeSettingsApp(state, replies: replies)
+    let session = ResolutionSession()
+    var closed = false
+    let form = ResolutionForm(
+      model: model,
+      operation: operation,
+      session: session,
+      close: { closed = true }
+    )
+    await form.load()
+    XCTAssertNotNil(session.error)
+    render(form, model: model)
+    model.network = .wifi(constrained: false)
+    form.retry()
+    try await awaitFeature { session.draft.review?.revision == "12" }
+    let old = session.draft.workingReview
+    let title = form.choice("title")
+    title.wrappedValue = .local
+    XCTAssertEqual(title.wrappedValue, .local)
+    form.choice("description").wrappedValue = .remote
+    form.choice("granularity").wrappedValue = .local
+    form.changed(old, session.draft.workingReview)
+    XCTAssertFalse(form.disabled)
+    form.save()
+    XCTAssertTrue(form.disabled)
+    try await awaitFeature { !session.saving }
+    XCTAssertFalse(closed)
+    XCTAssertEqual(session.draft.review?.revision, "13")
+    XCTAssertTrue(session.error?.contains("changed again") == true)
+    XCTAssertEqual(title.wrappedValue, .local)
+    form.save()
+    try await awaitFeature { !session.saving }
+    XCTAssertTrue(closed)
+    XCTAssertNil(session.error)
+    XCTAssertEqual(model.workspace?.voyages.first?.fields.title, voyage.fields.title)
+    XCTAssertEqual(model.workspace?.voyages.first?.fields.description, "Website description")
   }
 }

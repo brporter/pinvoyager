@@ -145,3 +145,102 @@ extension StorageViewsTests {
     XCTAssertNil(app.error)
   }
 }
+
+extension StorageViewsTests {
+  func testExportButtonPreparesArchiveAndCancelingFilesKeepsItAvailable() async throws {
+    var state = workspaceWithPhotos()
+    state.photos = []
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let app = try await makeSettingsApp(state, vault: FileVault(root: root))
+    let export = VoyageExport()
+    let buttons = FeatureButtons()
+    let window = try hostFeature(
+      ExportVoyageView(voyageId: state.voyages[0].id, export: export).buttonStyle(
+        FeatureButtons.Style(buttons: buttons)
+      ),
+      app: app,
+      router: SceneRouter()
+    )
+    defer { window.isHidden = true }
+    try await awaitFeature { export.preview != nil }
+    XCTAssertEqual(export.preview?.includedFiles, 0)
+    try await buttons.pressLast()
+    try await awaitFeature { export.archive != nil }
+    let archive = try XCTUnwrap(export.archive)
+    defer { try? FileManager.default.removeItem(at: archive.deletingLastPathComponent()) }
+    let host = try XCTUnwrap(window.rootViewController)
+    export.savingToFiles = true
+    func picker(in parent: UIViewController?) -> UIDocumentPickerViewController? {
+      guard let parent else { return nil }
+      if let picker = parent as? UIDocumentPickerViewController { return picker }
+      for child in parent.children {
+        if let picker = picker(in: child) { return picker }
+      }
+      return nil
+    }
+    try await awaitFeature {
+      host.presentedViewController?.isBeingPresented == false
+        && picker(in: host.presentedViewController) != nil
+    }
+    let controller = try XCTUnwrap(picker(in: host.presentedViewController))
+    let delegate = try XCTUnwrap(controller.delegate)
+    delegate.documentPickerWasCancelled?(controller)
+    try await awaitFeature { !export.savingToFiles && host.presentedViewController == nil }
+    XCTAssertEqual(export.archive, archive)
+    XCTAssertTrue(FileManager.default.fileExists(atPath: archive.path))
+    XCTAssertNil(app.error)
+  }
+
+  func testUnavailableDownloadDoesNotRemoveOriginalsOrStartTransfers() async throws {
+    let state = workspaceWithPhotos(remote: true)
+    let app = try await makeSettingsApp(state)
+    app.network = .wifi(constrained: false)
+    let buttons = FeatureButtons()
+    let view = ManageDownloadsView().buttonStyle(FeatureButtons.Style(buttons: buttons))
+    let window = try hostFeature(view, app: app, router: SceneRouter())
+    defer { window.isHidden = true }
+    try await buttons.pressLast()
+    try await awaitFeature { app.error != nil }
+    XCTAssertEqual(app.error, "Connect and sign in before downloading a website copy.")
+    XCTAssertTrue(app.downloadingVoyages.isEmpty)
+    XCTAssertEqual(app.workspace?.photos.compactMap(\.source).count, state.photos.count)
+  }
+
+  func testGuestStoragePreferenceDoesNotChangeAnyAccountPolicy() async throws {
+    let state = unlockedWorkspace()
+    let app = try await makeSettingsApp(state)
+    app.activeAccountId = nil
+    app.workspace = nil
+    let storage = StorageSettingsPresentation()
+    let binding = storage.keepOriginals(model: app)
+    XCTAssertTrue(binding.wrappedValue)
+    binding.wrappedValue = false
+    XCTAssertTrue(storage.confirmCleanup)
+    await storage.removeOriginals(model: app)
+    XCTAssertFalse(binding.wrappedValue)
+    let saved = try await app.store.read(accountId: state.account.id)
+    XCTAssertTrue(saved.policy.keepOriginals)
+    let buttons = FeatureButtons()
+    let view = Form { StorageSettingsSections() }.buttonStyle(
+      FeatureButtons.Style(buttons: buttons)
+    )
+    let window = try hostFeature(view, app: app, router: SceneRouter())
+    defer { window.isHidden = true }
+    try await buttons.pressLast()
+    XCTAssertFalse(binding.wrappedValue)
+    XCTAssertNil(app.error)
+  }
+
+  func testExportChoiceShowsMultipleDraftsWithoutReorderingStoredVoyages() async throws {
+    var state = workspaceWithPhotos()
+    state.voyages.append(
+      LocalVoyage(ownerId: state.account.id, fields: VoyageFields(title: "April", description: nil))
+    )
+    let app = try await makeSettingsApp(state)
+    let window = try hostFeature(ExportVoyagePickerView(), app: app, router: SceneRouter())
+    defer { window.isHidden = true }
+    XCTAssertEqual(app.workspace?.voyages.map(\.id), state.voyages.map(\.id))
+    XCTAssertNil(app.error)
+  }
+}

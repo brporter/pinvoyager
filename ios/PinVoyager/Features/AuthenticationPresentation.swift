@@ -155,21 +155,23 @@ final class BrowserAuthentication: NSObject,
     @escaping @Sendable (URL?, (any Error)?) -> Void
   ) -> any AuthenticationBrowserSession
 
+  static let systemFactory: Factory = { url, provider, complete in
+    let session = ASWebAuthenticationSession(
+      url: url,
+      callbackURLScheme: "pinvoyager",
+      completionHandler: complete
+    )
+    session.presentationContextProvider = provider
+    return session
+  }
+
   private let anchor: () -> ASPresentationAnchor
   private let factory: Factory
   private var session: (any AuthenticationBrowserSession)?
 
   init(
     anchor: @escaping () -> ASPresentationAnchor,
-    factory: @escaping Factory = { url, provider, complete in
-      let session = ASWebAuthenticationSession(
-        url: url,
-        callbackURLScheme: "pinvoyager",
-        completionHandler: complete
-      )
-      session.presentationContextProvider = provider
-      return session
-    }
+    factory: @escaping Factory = BrowserAuthentication.systemFactory
   ) {
     self.anchor = anchor
     self.factory = factory

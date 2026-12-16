@@ -19,13 +19,34 @@ struct PrecisionPickerView: View {
   }
 
   var body: some View {
+    PrecisionOptions(
+      choice: $choice,
+      coordinate: coordinate,
+      confirm: confirm,
+      close: dismiss.callAsFunction
+    )
+  }
+}
+
+struct PrecisionOptions: View {
+  @Binding
+  var choice: Granularity
+  let coordinate: Coordinate?
+  let confirm: (Granularity) -> Void
+  let close: () -> Void
+
+  func select(_ value: Granularity) -> () -> Void { { choice = value } }
+  func done() {
+    confirm(choice)
+    close()
+  }
+
+  var body: some View {
     NavigationStack {
       List {
         Section {
           ForEach(Granularity.allCases, id: \.self) { value in
-            Button {
-              choice = value
-            } label: {
+            Button(action: select(value)) {
               HStack {
                 Text(value.label)
                 Spacer()
@@ -49,12 +70,9 @@ struct PrecisionPickerView: View {
           }
         }
       }.navigationTitle("Location precision").toolbar {
-        ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+        ToolbarItem(placement: .cancellationAction) { Button("Cancel", action: close) }
         ToolbarItem(placement: .confirmationAction) {
-          Button("Done") {
-            confirm(choice)
-            dismiss()
-          }.disabled(!choice.canPublish)
+          Button("Done", action: done).disabled(!choice.canPublish)
         }
       }
     }

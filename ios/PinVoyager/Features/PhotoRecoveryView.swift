@@ -13,17 +13,19 @@ struct PhotoRecoveryView: View {
   let photo: LocalPhoto
 
   @State
-  private var selected: PhotosPickerItem?
-
-  @State
-  private var maximum = 2048
-
-  @State
-  private var publicConsent = false
-
-  @State
   private var recovery = PhotoRecovery()
 
+  var body: some View {
+    RecoveryForm(model: model, photo: photo, recovery: recovery, close: dismiss.callAsFunction)
+  }
+}
+
+struct RecoveryForm: View {
+  let model: AppModel
+  let photo: LocalPhoto
+  @Bindable
+  var recovery: PhotoRecovery
+  let close: () -> Void
   private var published: Bool {
     model.workspace?.voyages.first { $0.id == photo.voyageId }?.confirmedPublished == true
   }
@@ -37,42 +39,59 @@ struct PhotoRecoveryView: View {
             "A replacement gets a new upload identity. Your current photo stays in the voyage until the replacement is saved. Imported originals remain available in your local export."
           )
           if published {
-            Toggle("The replacement will become public as it uploads", isOn: $publicConsent)
+            Toggle(
+              "The replacement will become public as it uploads",
+              isOn: $recovery.publicConsent
+            )
           }
-          PhotosPicker(selection: $selected, matching: .images, preferredItemEncoding: .current) {
+          PhotosPicker(
+            selection: $recovery.selected,
+            matching: .images,
+            preferredItemEncoding: .current
+          ) {
             Label("Choose a replacement source", systemImage: "photo")
-          }.disabled(recovery.working || (published && !publicConsent))
+          }.disabled(disabled)
         }
         if photo.source != nil {
           Section("Smaller supported copy") {
             Text(
               "Create a JPEG with fewer pixels. Location and capture date are retained when recorded. The original bytes are kept."
             )
-            Picker("JPEG longest edge", selection: $maximum) {
+            Picker("JPEG longest edge", selection: $recovery.maximum) {
               ForEach([512, 1024, 2048], id: \.self) { Text("\($0) pixels").tag($0) }
             }
-            Button("Create smaller JPEG copy") { Task { await recover(.smaller(maximum)) } }
-              .disabled(recovery.working || (published && !publicConsent))
+            Button("Create smaller JPEG copy", action: smaller)
+              .disabled(disabled)
           }
         }
         if recovery.working { ProgressView("Saving replacement") }
         if let error = recovery.error { ErrorNotice(message: error) }
       }.navigationTitle("Recover photograph")
-        .toolbar { Button("Close") { dismiss() }.disabled(recovery.working) }
-        .onChange(of: selected) { _, item in
-          if let item {
-            let source = PickerPhotoSource(item: item, filename: photo.filename)
-            Task { await recover(.replacement(source)) }
-          }
-        }
+        .toolbar { Button("Close", action: close).disabled(recovery.working) }
+        .onChange(of: recovery.selected, selected)
     }.interactiveDismissDisabled(recovery.working)
   }
 
-  private func recover(_ source: PhotoRecovery.Source) async {
+  var disabled: Bool { recovery.working || (published && !recovery.publicConsent) }
+
+  func smaller() { Task { await recover(.smaller(recovery.maximum)) } }
+  func selected(_: PhotosPickerItem?, _ item: PhotosPickerItem?) {
+    if let item {
+      let source = PickerPhotoSource(item: item, filename: photo.filename)
+      Task { await recover(.replacement(source)) }
+    }
+  }
+
+  func recover(_ source: PhotoRecovery.Source) async {
     guard !recovery.working else { return }
-    defer { selected = nil }
-    if await recovery.save(source, photo: photo, model: model, publicConsent: publicConsent) {
-      dismiss()
+    defer { recovery.selected = nil }
+    if await recovery.save(
+      source,
+      photo: photo,
+      model: model,
+      publicConsent: recovery.publicConsent
+    ) {
+      close()
     }
   }
 }
@@ -85,6 +104,9 @@ final class PhotoRecovery {
     case replacement(any PhotoAcquiring)
   }
 
+  var selected: PhotosPickerItem?
+  var maximum = 2048
+  var publicConsent = false
   private(set) var working = false
   private(set) var error: String?
 

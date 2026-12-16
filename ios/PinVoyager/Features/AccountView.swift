@@ -11,9 +11,6 @@ struct AccountView: View {
   private var router
 
   @State
-  private var signOut = false
-
-  @State
   private var departure: SignOutPresentation
 
   init(departure: SignOutPresentation = SignOutPresentation()) {
@@ -26,12 +23,12 @@ struct AccountView: View {
         if !departure.publishedBeforeSignOut.isEmpty {
           Section("Publication completed before cancellation") {
             Text("The voyage is public. Choose whether to make it private before signing out.")
-            Button("Unpublish now and sign out") {
-              departure.start(.unpublish, model: model)
-            }.disabled(departure.signingOut || model.offline)
-            Button("Leave voyage public and sign out") {
-              departure.start(.keepDrafts, model: model)
-            }
+            Button("Unpublish now and sign out", action: departure.action(.unpublish, model: model))
+              .disabled(departure.signingOut || model.offline)
+            Button(
+              "Leave voyage public and sign out",
+              action: departure.action(.keepDrafts, model: model)
+            )
             .disabled(departure.signingOut)
             Button("Keep account open") { departure.publishedBeforeSignOut = [] }.disabled(
               departure.signingOut
@@ -58,7 +55,9 @@ struct AccountView: View {
           if account.profile.isSiteAdmin == true {
             Link("Administration website", destination: model.webOrigin.url(path: ["admin"]))
           }
-          Button("Sign out", role: .destructive) { signOut = true }.disabled(departure.signingOut)
+          Button("Sign out", role: .destructive) { departure.confirming = true }.disabled(
+            departure.signingOut
+          )
           NavigationLink("Delete account", value: SceneDestination.deletion).disabled(
             model.offline
           )
@@ -93,28 +92,35 @@ struct AccountView: View {
     .task { if !AppBootstrap.isUITesting { await model.reloadDeletionRecovery() } }
     .confirmationDialog(
       "Sign out of this account?",
-      isPresented: $signOut,
+      isPresented: $departure.confirming,
       titleVisibility: .visible
     ) {
       if !departure.armedPublicationIds(in: model.workspace).isEmpty {
         if !model.offline {
-          Button("Cancel publication and sign out") {
-            departure.start(.cancelPublication, model: model)
-          }.disabled(!model.nativeSupported)
+          Button(
+            "Cancel publication and sign out",
+            action: departure.action(.cancelPublication, model: model)
+          ).disabled(!model.nativeSupported)
         }
-        Button("Leave publication scheduled and sign out") {
-          departure.start(.keepDrafts, model: model)
-        }
-        Button("Delete local drafts and leave publication scheduled", role: .destructive) {
-          departure.start(.deleteDrafts, model: model)
-        }
+        Button(
+          "Leave publication scheduled and sign out",
+          action: departure.action(.keepDrafts, model: model)
+        )
+        Button(
+          "Delete local drafts and leave publication scheduled",
+          role: .destructive,
+          action: departure.action(.deleteDrafts, model: model)
+        )
       } else {
-        Button("Keep drafts on this device and sign out") {
-          departure.start(.keepDrafts, model: model)
-        }
-        Button("Delete local drafts and sign out", role: .destructive) {
-          departure.start(.deleteDrafts, model: model)
-        }
+        Button(
+          "Keep drafts on this device and sign out",
+          action: departure.action(.keepDrafts, model: model)
+        )
+        Button(
+          "Delete local drafts and sign out",
+          role: .destructive,
+          action: departure.action(.deleteDrafts, model: model)
+        )
       }
       Button("Cancel", role: .cancel) {}
     } message: {
@@ -133,12 +139,17 @@ final class SignOutPresentation {
     case keepDrafts, deleteDrafts, cancelPublication, unpublish
   }
 
+  var confirming = false
   private(set) var signingOut = false
   var publishedBeforeSignOut: Set<UUID> = []
 
   func armedPublicationIds(in state: Workspace?) -> Set<UUID> {
     guard let state else { return [] }
     return Set(state.publicationIntents.filter { state.publicationMayProceed($0) }.map(\.id))
+  }
+
+  func action(_ choice: Choice, model: AppModel) -> () -> Void {
+    { self.start(choice, model: model) }
   }
 
   @discardableResult
@@ -207,7 +218,17 @@ struct SignInView: View {
               },
               id: \.self
             ) { provider in
-              ProviderSignInButton(provider: provider) { signIn(provider) }.disabled(
+              ProviderSignInButton(
+                provider: provider,
+                action: AccountAuthentication.signInAction(
+                  provider: provider,
+                  linking: linking,
+                  model: model,
+                  window: window,
+                  presentation: $presentation,
+                  completed: { dismiss() }
+                )
+              ).disabled(
                 busy || model.offline || !model.nativeAuthenticationAvailable
                   || (provider == "apple" && model.capabilities?.nativeAppleAuthentication != true)
               ).listRowSeparator(.hidden)
@@ -231,14 +252,6 @@ struct SignInView: View {
       }
     }.task { await model.checkCapabilities() }.interactiveDismissDisabled(busy)
   }
-
-  private func signIn(_ provider: String) {
-    let attempt = AccountAuthentication(model: model, window: window, presentation: presentation)
-    presentation = attempt.presentation
-    Task {
-      if await attempt.signIn(provider: provider, linking: linking) { dismiss() }
-    }
-  }
 }
 
 @MainActor
@@ -259,6 +272,39 @@ struct AccountAuthentication {
         browser: BrowserAuthentication(anchor: { window.anchor() }),
         apple: SystemAppleAuthorization(anchor: { window.anchor() })
       )
+  }
+
+  // Take the account snapshot when the user taps, not while the provider list is built.
+  static func signInAction(
+    provider: String,
+    linking: Bool,
+    model: AppModel,
+    window: WindowContext,
+    presentation: Binding<AuthenticationPresentation?>,
+    completed: @escaping @MainActor () -> Void
+  ) -> () -> Void {
+    {
+      let attempt = Self(model: model, window: window, presentation: presentation.wrappedValue)
+      presentation.wrappedValue = attempt.presentation
+      Task {
+        if await attempt.signIn(provider: provider, linking: linking) { completed() }
+      }
+    }
+  }
+
+  static func deletionAction(
+    provider: String,
+    model: AppModel,
+    window: WindowContext,
+    presentation: Binding<AuthenticationPresentation?>,
+    deletion: DeletionPreparation
+  ) -> () -> Void {
+    {
+      guard model.activeAccountId != nil else { return }
+      let attempt = Self(model: model, window: window, presentation: presentation.wrappedValue)
+      presentation.wrappedValue = attempt.presentation
+      Task { await attempt.verifyDeletion(provider: provider, deletion: deletion) }
+    }
   }
 
   private func checkSession() throws {
@@ -465,7 +511,16 @@ struct DeleteAccountView: View {
             Text("Verify a linked sign-in method before confirming deletion.")
           }
           ForEach(providers, id: \.self) { provider in
-            Button("Verify with \(provider.capitalized)") { authenticate(provider) }.disabled(
+            Button(
+              "Verify with \(provider.capitalized)",
+              action: AccountAuthentication.deletionAction(
+                provider: provider,
+                model: model,
+                window: window,
+                presentation: $presentation,
+                deletion: deletion
+              )
+            ).disabled(
               busy || model.offline
             )
           }
@@ -492,13 +547,6 @@ struct DeleteAccountView: View {
 
   private var providers: [String] {
     DeletionPreparation.providers(model.identities.map(\.provider))
-  }
-
-  private func authenticate(_ provider: String) {
-    guard model.activeAccountId != nil else { return }
-    let attempt = AccountAuthentication(model: model, window: window, presentation: presentation)
-    presentation = attempt.presentation
-    Task { await attempt.verifyDeletion(provider: provider, deletion: deletion) }
   }
 }
 

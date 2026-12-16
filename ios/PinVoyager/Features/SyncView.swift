@@ -177,11 +177,6 @@ struct SyncSettingsView: View {
   @Environment(AppModel.self)
   private var model
 
-  #if DEBUG
-    @State
-    private var initialNotificationAuthorization: UNAuthorizationStatus?
-  #endif
-
   var body: some View {
     Form {
       Section("Network") {
@@ -227,19 +222,7 @@ struct SyncSettingsView: View {
           if AppBootstrap.isUITesting,
             ProcessInfo.processInfo.arguments.contains("--notification-permission-diagnostics")
           {
-            Group {
-              if let status = initialNotificationAuthorization {
-                Text(
-                  "Notification authorization: \(status == .notDetermined ? "notDetermined" : String(status.rawValue))"
-                )
-                .accessibilityIdentifier("notifications.initial-authorization")
-              } else {
-                ProgressView("Checking notification authorization")
-              }
-            }.task {
-              initialNotificationAuthorization = await UNUserNotificationCenter.current()
-                .notificationSettings().authorizationStatus
-            }
+            NotificationPermissionDiagnostics()
           }
         #endif
         Toggle(
@@ -259,6 +242,29 @@ struct SyncSettingsView: View {
     }.navigationTitle("Sync and storage")
   }
 }
+
+#if DEBUG
+  struct NotificationPermissionDiagnostics: View {
+    @State
+    private var status: UNAuthorizationStatus?
+
+    static func label(_ status: UNAuthorizationStatus) -> String {
+      "Notification authorization: \(status == .notDetermined ? "notDetermined" : String(status.rawValue))"
+    }
+
+    var body: some View {
+      Group {
+        if let status {
+          Text(Self.label(status)).accessibilityIdentifier("notifications.initial-authorization")
+        } else {
+          ProgressView("Checking notification authorization")
+        }
+      }.task {
+        status = await UNUserNotificationCenter.current().notificationSettings().authorizationStatus
+      }
+    }
+  }
+#endif
 
 extension AppModel {
   func syncPreference(_ preference: SyncPreference) -> Binding<Bool> {

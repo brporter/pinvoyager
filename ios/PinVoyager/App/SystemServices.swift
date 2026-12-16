@@ -340,18 +340,20 @@ final class TransferDelegate: NSObject, URLSessionDataDelegate, @unchecked Senda
       response: response.map { response in
         HTTPResponse(
           status: response.statusCode,
-          headers: Dictionary(
-            response.allHeaderFields.map {
-              (String(describing: $0.key), String(describing: $0.value))
-            },
-            uniquingKeysWith: { _, new in new }
-          ),
+          headers: Self.responseHeaders(response.allHeaderFields),
           body: body
         )
       },
       transportError: (error as? URLError)?.code ?? (error == nil ? nil : .unknown)
     )
     DispatchQueue.main.async { self.completed(result) }
+  }
+
+  static func responseHeaders(_ fields: [AnyHashable: Any]) -> [String: String] {
+    Dictionary(
+      fields.map { (String(describing: $0.key), String(describing: $0.value)) },
+      uniquingKeysWith: { _, new in new }
+    )
   }
 
   func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {

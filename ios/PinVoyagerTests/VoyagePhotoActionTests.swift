@@ -92,7 +92,7 @@ final class VoyagePhotoActionTests: XCTestCase {
     let picked = try XCTUnwrap(app.workspace?.photos.first { $0.filename == "new.jpg" })
     XCTAssertEqual(picked.cellularException, true)
     XCTAssertNotNil(picked.source)
-    try await batch.saveImportedFile(file, voyage: voyage, model: app)
+    try await PhotoImportActions(batch: batch, voyage: voyage, model: app).usePhoto(file)
     let captured = try XCTUnwrap(app.workspace?.photos.first { $0.filename == "camera.jpg" })
     XCTAssertNotEqual(captured.cellularException, true)
     XCTAssertNotNil(captured.source)
@@ -104,7 +104,7 @@ final class VoyagePhotoActionTests: XCTestCase {
     )
     XCTAssertFalse(refused)
     do {
-      try await batch.saveImportedFile(file, voyage: voyage, model: app)
+      try await PhotoImportActions(batch: batch, voyage: voyage, model: app).usePhoto(file)
       XCTFail("An import must not follow the user into another account")
     } catch WorkspaceError.locked {}
     let persisted = try await app.store.read(accountId: voyage.ownerId)
