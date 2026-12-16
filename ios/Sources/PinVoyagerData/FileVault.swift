@@ -43,6 +43,16 @@ public actor FileVault {
     try Data(contentsOf: url(relativePath, accountId: accountId))
   }
 
+  static func byteCount(_ values: URLResourceValues) -> Int64 { Int64(values.fileSize ?? 0) }
+
+  // Reserve space for both the original and the prepared upload.
+  static func checkCapacity(for size: Int64, available: Int64?) throws {
+    let capacity = available ?? Int64.max
+    guard size <= (capacity - 100 * 1_024 * 1_024) / 2 else {
+      throw FileVaultError.insufficientSpace
+    }
+  }
+
   public func importFile(
     _ source: URL,
     accountId: UUID,
@@ -56,21 +66,19 @@ public actor FileVault {
     }
     let values = try source.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
     guard values.isRegularFile == true else { throw FileVaultError.missingSource }
-    let size = Int64(values.fileSize ?? 0)
+    let size = Self.byteCount(values)
     guard size > 0, size <= maxBytes else { throw FileVaultError.tooLarge }
     let available =
       try root.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
-      .volumeAvailableCapacityForImportantUsage ?? Int64.max
-    guard size <= (available - 100 * 1_024 * 1_024) / 2 else {
-      throw FileVaultError.insufficientSpace
-    }
+      .volumeAvailableCapacityForImportantUsage
+    try Self.checkCapacity(for: size, available: available)
     let relative = "originals/\(photoId.uuidString)"
     let destination = try url(relative, accountId: accountId)
     try Self.protectDirectory(destination.deletingLastPathComponent())
     let staging = destination.appendingPathExtension("part")
     let input = try FileHandle(forReadingFrom: source)
     defer { try? input.close() }
-    let header = try input.read(upToCount: 32) ?? Data()
+    let header = try input.read(upToCount: 32)
     let mediaType = try Self.mediaType(header)
     try input.seek(toOffset: 0)
     FileManager.default.createFile(atPath: staging.path, contents: nil)
@@ -113,7 +121,7 @@ public actor FileVault {
     else { throw FileVaultError.missingSource }
     let file = try FileHandle(forReadingFrom: source)
     defer { try? file.close() }
-    let type = try Self.mediaType(try file.read(upToCount: 32) ?? Data())
+    let type = try Self.mediaType(try file.read(upToCount: 32))
     try file.seek(toOffset: 0)
     var hash = SHA256()
     var count: Int64 = 0
@@ -261,8 +269,8 @@ public actor FileVault {
     #endif
   }
 
-  static func mediaType(_ header: Data) throws -> String {
-    let bytes = [UInt8](header)
+  static func mediaType(_ header: Data?) throws -> String {
+    let bytes = [UInt8](header ?? Data())
     if bytes.starts(with: [0xff, 0xd8, 0xff]) { return "image/jpeg" }
     if bytes.starts(with: [137, 80, 78, 71, 13, 10, 26, 10]) { return "image/png" }
     if bytes.count >= 12, String(decoding: bytes[0..<4], as: UTF8.self) == "RIFF",
@@ -302,7 +310,7 @@ public struct MultipartBody: Sendable {
     )
     let suffix = Data("\r\n--\(boundary)--\r\n".utf8)
     let size =
-      Int64(try source.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0)
+      FileVault.byteCount(try source.resourceValues(forKeys: [.fileSizeKey]))
       + Int64(prefix.count + suffix.count)
     guard size <= maxBytes else { throw FileVaultError.tooLarge }
     try FileVault.protectDirectory(destination.deletingLastPathComponent())

@@ -988,3 +988,32 @@ async fn an_incomplete_saved_receipt_never_recreates_an_already_committed_resour
         "in_progress"
     );
 }
+
+#[sqlx::test]
+async fn native_upload_allows_a_trailing_form_field_without_counting_it_as_a_photo(pool: PgPool) {
+    let client = Client::new(pool).await;
+    let voyage = id(&client.create().await);
+    let mut bytes = b"--native\r\nContent-Disposition: form-data; name=\"file\"; filename=\"photo.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n".to_vec();
+    bytes.extend_from_slice(&client::jpeg());
+    bytes.extend_from_slice(b"\r\n--native\r\nContent-Disposition: form-data; name=\"caption\"\r\n\r\nA walk\r\n--native--\r\n");
+    let request = Request::post(format!("/api/voyages/{voyage}/photos"))
+        .header(header::AUTHORIZATION, format!("Bearer {}", client.token))
+        .header(header::CONTENT_TYPE, "multipart/form-data; boundary=native")
+        .header("Idempotency-Key", Uuid::now_v7().to_string())
+        .header("X-PinVoyager-Upload-Visibility", "draft")
+        .body(Body::from(bytes))
+        .expect("multipart");
+    let response = client
+        .router
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("router");
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM photos WHERE voyage_id=$1")
+        .bind(voyage)
+        .fetch_one(&client.pool)
+        .await
+        .expect("photos");
+    assert_eq!(count, 1);
+}

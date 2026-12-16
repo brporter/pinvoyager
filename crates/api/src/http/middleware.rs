@@ -279,4 +279,29 @@ mod tests {
         *response.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
         assert!(log_response(&response, Duration::ZERO));
     }
+
+    #[tokio::test]
+    async fn only_a_direct_loopback_health_response_receives_the_quiet_marker() {
+        use tower::ServiceExt as _;
+        let deadlines = Deadlines {
+            request: Duration::from_secs(1),
+            upload: Duration::from_secs(1),
+            upload_idle: Duration::from_secs(1),
+        };
+        let router = axum::Router::new()
+            .route("/health", axum::routing::get(|| async { StatusCode::OK }))
+            .layer(axum::middleware::from_fn_with_state(
+                deadlines,
+                timeout_request,
+            ));
+        for (peer, quiet) in [("127.0.0.1:1234", true), ("192.0.2.5:1234", false)] {
+            let request = Request::builder()
+                .uri("/health")
+                .extension(ConnectInfo(peer.parse::<SocketAddr>().expect("address")))
+                .body(Body::empty())
+                .expect("request");
+            let reply = router.clone().oneshot(request).await.expect("reply");
+            assert_eq!(reply.extensions().get::<LocalLiveness>().is_some(), quiet);
+        }
+    }
 }

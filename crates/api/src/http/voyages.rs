@@ -413,14 +413,15 @@ async fn create_request(
         async move |connection, _| {
             let response = create_in(connection, user.user_id, body).await?;
             let revision = super::mutations::revision(connection, response.id, None).await?;
-            Ok(super::mutations::Outcome::json(
+            super::mutations::Outcome::json(
                 StatusCode::CREATED,
                 response.id,
                 response.id,
                 "voyage",
                 revision,
                 response,
-            )?)
+            )
+            .map_err(Rejection::from)
         },
     )
     .await
@@ -556,14 +557,8 @@ async fn update_request(
         async move |connection, expected| {
             let response = update_in(connection, id, user.user_id, body, expected).await?;
             let revision = super::mutations::revision(connection, id, None).await?;
-            Ok(super::mutations::Outcome::json(
-                StatusCode::OK,
-                id,
-                id,
-                "voyage",
-                revision,
-                response,
-            )?)
+            super::mutations::Outcome::json(StatusCode::OK, id, id, "voyage", revision, response)
+                .map_err(Rejection::from)
         },
     )
     .await
@@ -799,14 +794,8 @@ async fn reorder_operation(
         async move |connection, expected| {
             let response = reorder_in(connection, id, owner, body, expected, complete).await?;
             let revision = super::mutations::revision(connection, id, None).await?;
-            Ok(super::mutations::Outcome::json(
-                StatusCode::OK,
-                id,
-                id,
-                "voyage",
-                revision,
-                response,
-            )?)
+            super::mutations::Outcome::json(StatusCode::OK, id, id, "voyage", revision, response)
+                .map_err(Rejection::from)
         },
     )
     .await

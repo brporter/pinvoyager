@@ -15,34 +15,44 @@ struct PinVoyagerApp: App {
 
   var body: some Scene {
     WindowGroup {
-      Group {
-        if let model = bootstrap.model {
-          RootView(model: model)
-        } else if let error = bootstrap.error {
-          ContentUnavailableView {
-            Label(
-              "Saved work could not be opened",
-              systemImage: "externaldrive.badge.exclamationmark"
-            )
-          } description: {
-            Text(error)
-          } actions: {
-            Button("Try again") { Task { await bootstrap.start() } }
-            ShareLink("Export recoverable local files", item: AppBootstrap.directory)
-          }
-        } else {
-          ProgressView("Opening saved voyages")
+      StartupView(bootstrap: bootstrap)
+        .task { await bootstrap.start() }
+        .onChange(of: phase) { _, phase in
+          bootstrap.transition(
+            to: phase,
+            testing: AppBootstrap.isUITesting,
+            prepare: delegate.schedulePreparation
+          )
         }
-      }
-      .task { await bootstrap.start() }
-      .onChange(of: phase) { _, phase in
-        guard !AppBootstrap.isUITesting else { return }
-        if phase == .active {
-          Task {
-            await bootstrap.model?.activate()
-          }
+    }
+  }
+}
+
+struct StartupView: View {
+  let bootstrap: AppBootstrap
+
+  func retry() {
+    Task { await bootstrap.start() }
+  }
+
+  var body: some View {
+    Group {
+      if let model = bootstrap.model {
+        RootView(model: model)
+      } else if let error = bootstrap.error {
+        ContentUnavailableView {
+          Label(
+            "Saved work could not be opened",
+            systemImage: "externaldrive.badge.exclamationmark"
+          )
+        } description: {
+          Text(error)
+        } actions: {
+          Button("Try again", action: retry)
+          ShareLink("Export recoverable local files", item: AppBootstrap.directory)
         }
-        if phase == .background { delegate.schedulePreparation() }
+      } else {
+        ProgressView("Opening saved voyages")
       }
     }
   }
@@ -72,6 +82,12 @@ final class AppBootstrap {
 
   nonisolated static var directory: URL {
     URL.applicationSupportDirectory.appendingPathComponent("PinVoyager", isDirectory: true)
+  }
+
+  func transition(to phase: ScenePhase, testing: Bool, prepare: () -> Void) {
+    guard !testing else { return }
+    if phase == .active { Task { await model?.activate() } }
+    if phase == .background { prepare() }
   }
 
   func start() async {

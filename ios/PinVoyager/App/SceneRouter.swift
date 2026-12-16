@@ -52,22 +52,25 @@ final class SceneRouter {
   }
 
   func restorationData(accountId: UUID?) -> Data {
+    Self.encode(
+      Saved(
+        version: 1,
+        accountId: accountId,
+        tab: selectedTab,
+        discover: discoverPath,
+        voyages: voyagePath,
+        sync: syncPath,
+        account: accountPath,
+        pending: pendingRoute,
+        deferred: deferredRoute
+      )
+    )
+  }
+
+  static func encode<T: Encodable>(_ value: T) -> Data {
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.sortedKeys]
-    return
-      (try? encoder.encode(
-        Saved(
-          version: 1,
-          accountId: accountId,
-          tab: selectedTab,
-          discover: discoverPath,
-          voyages: voyagePath,
-          sync: syncPath,
-          account: accountPath,
-          pending: pendingRoute,
-          deferred: deferredRoute
-        )
-      )) ?? Data()
+    return (try? encoder.encode(value)) ?? Data()
   }
 
   func restore(_ data: Data, workspace: Workspace?) {

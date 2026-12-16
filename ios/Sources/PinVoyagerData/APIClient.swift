@@ -53,11 +53,15 @@ public final class URLSessionTransport: HTTPTransport, Sendable {
     guard let response = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
     return HTTPResponse(
       status: response.statusCode,
-      headers: Dictionary(
-        response.allHeaderFields.map { (String(describing: $0.key), String(describing: $0.value)) },
-        uniquingKeysWith: { _, new in new }
-      ),
+      headers: Self.headerFields(response.allHeaderFields),
       body: data
+    )
+  }
+
+  static func headerFields(_ headers: [AnyHashable: Any]) -> [String: String] {
+    Dictionary(
+      headers.map { (String(describing: $0.key), String(describing: $0.value)) },
+      uniquingKeysWith: { _, new in new }
     )
   }
 }

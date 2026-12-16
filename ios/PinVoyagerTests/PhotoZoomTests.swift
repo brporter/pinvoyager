@@ -33,3 +33,36 @@ final class PhotoZoomTests: XCTestCase {
     XCTAssertEqual(zoomStates, [true, false])
   }
 }
+
+extension PhotoZoomTests {
+  private func restored<View: UIView>(_ view: View) throws -> View {
+    let archive = try NSKeyedArchiver.archivedData(
+      withRootObject: view,
+      requiringSecureCoding: false
+    )
+    let decoder = try NSKeyedUnarchiver(forReadingFrom: archive)
+    defer { decoder.finishDecoding() }
+    decoder.requiresSecureCoding = false
+    return try XCTUnwrap(decoder.decodeObject(forKey: NSKeyedArchiveRootObjectKey) as? View)
+  }
+
+  func testPhotoAndWindowProbeArchiveRestoration() throws {
+    let frame = CGRect(x: 0, y: 0, width: 180, height: 120)
+    let scroll = try restored(PhotoScrollView(frame: frame))
+    scroll.layoutSubviews()
+    XCTAssertTrue(scroll.photo.superview === scroll)
+    XCTAssertEqual(scroll.photo.frame, scroll.bounds)
+    let zoom = ZoomablePhoto(image: UIImage())
+    XCTAssertFalse(zoom.resetZoom)
+
+    let context = WindowContext()
+    let probe = try restored(WindowProbe(windowContext: context))
+    XCTAssertFalse(probe.isUserInteractionEnabled)
+    probe.windowContext = context
+    let window = UIWindow(frame: frame)
+    window.addSubview(probe)
+    XCTAssertTrue(context.window === window)
+    probe.removeFromSuperview()
+    XCTAssertNil(context.window)
+  }
+}

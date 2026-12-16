@@ -56,14 +56,20 @@ impl ContentHash {
     /// Hashes a file's contents. CPU-bound on large files — call under
     /// `spawn_blocking`.
     pub fn of_file(path: &Path) -> Result<Self, PhotoError> {
-        let mut file = std::fs::File::open(path).map_err(PhotoError::Storage)?;
+        Self::read_file(path).map_err(PhotoError::Storage)
+    }
+
+    /// Keep the I/O error available to readers that distinguish a missing file
+    /// from other storage failures, such as the owner download manifest.
+    pub(crate) fn read_file(path: &Path) -> std::io::Result<Self> {
+        let mut file = std::fs::File::open(path)?;
 
         // Hash in fixed-size chunks without buffering the entire upload.
         let mut hasher = Sha256::new();
         let mut buffer = vec![0u8; HASH_CHUNK_BYTES];
 
         loop {
-            let read = file.read(&mut buffer).map_err(PhotoError::Storage)?;
+            let read = file.read(&mut buffer)?;
             if read == 0 {
                 break;
             }
@@ -221,17 +227,24 @@ pub fn remove_content(root: &Path, hash: &ContentHash) -> Result<(), PhotoError>
     Ok(())
 }
 
+/// File maintenance tolerates concurrent removals. Other I/O failures must
+/// reach the caller so the operation can be retried and reported.
+pub(super) fn if_present<T>(result: std::io::Result<T>) -> std::io::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// Unlinks a path, treating "already gone" as success.
 ///
 /// A photo deleted before its variants were generated has none, and a delete
 /// retried after a partial failure finds some of them missing. Both are
 /// ordinary, and neither should stop the rest of the removal.
 fn remove_if_present(path: &Path) -> Result<(), PhotoError> {
-    match std::fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(PhotoError::Storage(err)),
-    }
+    if_present(std::fs::remove_file(path)).map_err(PhotoError::Storage)?;
+    Ok(())
 }
 
 /// Drops a temporary file, logging rather than failing.

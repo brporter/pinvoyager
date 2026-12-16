@@ -168,3 +168,169 @@ func explicitSourceReplacementUsesFreshKeysAndKeepsTheOriginalUntilTheCopyIsDura
     }
   )
 }
+
+@Test
+func directImportRetainsAFailedPlaceholderAndSavesAValidFile() async throws {
+  let directory = try temporaryDirectory()
+  defer { try? FileManager.default.removeItem(at: directory) }
+  let store = try CoreDataWorkspaceStore(url: nil)
+  let state = workspaceWithPhotos()
+  let account = state.account.id
+  let voyage = state.voyages[0].id
+  try await store.insert(state)
+  let importer = PhotoImportService(store: store, vault: try FileVault(root: directory))
+  let missing = directory.appendingPathComponent("missing.jpg")
+  await #expect(throws: (any Error).self) {
+    try await importer.saveFile(missing, accountId: account, voyageId: voyage, maxBytes: 25_000_000)
+  }
+  let file = try await FixturePhotoSource(filename: "test.heic", fails: false).acquire()
+  defer { try? FileManager.default.removeItem(at: file) }
+  let id = try await importer.saveFile(
+    file,
+    accountId: account,
+    voyageId: voyage,
+    maxBytes: 25_000_000
+  )
+  let saved = try await store.read(accountId: account)
+  #expect(saved.photos.filter { $0.transfer == .needsSource }.count == 1)
+  #expect(saved.photos.first { $0.id == id }?.transfer == .saved)
+  #expect(saved.operations.count == 1)
+}
+
+@Test
+func staleOrOversizedImportsDoNotChangeTheQueue() async throws {
+  let state = workspaceWithPhotos()
+  let account = state.account.id
+  let voyage = state.voyages[0].id
+  let store = try CoreDataWorkspaceStore(url: nil)
+  try await store.insert(state)
+  let repository = LocalRepository(store: store)
+  let stale = state.account.generation + 1
+  await #expect(throws: ValidationError.self) {
+    try await repository.beginImports(
+      accountId: account,
+      voyageId: voyage,
+      filenames: Array(repeating: "photo.jpg", count: 101)
+    )
+  }
+  await #expect(throws: WorkspaceError.locked) {
+    try await repository.beginImports(
+      accountId: account,
+      voyageId: voyage,
+      filenames: ["stale.jpg"],
+      expectedGeneration: stale
+    )
+  }
+  await #expect(throws: WorkspaceError.locked) {
+    try await repository.beginReplacement(
+      accountId: account,
+      photoId: state.photos[0].id,
+      filename: "stale.jpg",
+      expectedGeneration: stale
+    )
+  }
+  await #expect(throws: WorkspaceError.locked) {
+    try await repository.addPhoto(
+      accountId: account,
+      photo: state.photos[0],
+      expectedGeneration: stale
+    )
+  }
+  let unchanged = try await store.read(accountId: account)
+  #expect(unchanged.photos.count == state.photos.count)
+  #expect(unchanged.photos(for: voyage) == state.photos(for: voyage))
+  #expect(unchanged.operations.isEmpty)
+}
+
+@Test
+func retryingAReplacementRequiresConsentAndRetainsTheOriginalUntilPrepared() async throws {
+  var state = workspaceWithPhotos(remote: true)
+  state.voyages[0].confirmedPublished = true
+  let account = state.account.id
+  let original = state.photos[0]
+  let store = try CoreDataWorkspaceStore(url: nil)
+  try await store.insert(state)
+  let repository = LocalRepository(store: store)
+  await #expect(throws: ValidationError.self) {
+    try await repository.beginReplacement(
+      accountId: account,
+      photoId: original.id,
+      filename: "private.jpg"
+    )
+  }
+  let first = try await repository.beginReplacement(
+    accountId: account,
+    photoId: original.id,
+    filename: "first.jpg",
+    publicConsent: true
+  )
+  let retry = try await repository.beginReplacement(
+    accountId: account,
+    photoId: first,
+    filename: "retry.jpg",
+    publicConsent: true
+  )
+  let pending = try await store.read(accountId: account)
+  #expect(pending.photos.first { $0.id == first }?.transfer == .removed)
+  #expect(pending.photos.first { $0.id == original.id }?.deleted == false)
+  var replacement = try #require(pending.photos.first { $0.id == retry })
+  #expect(replacement.replacesPhotoId == original.id)
+  replacement.source = original.source
+  try await store.update(accountId: account) { current in
+    let index = try #require(current.photos.firstIndex { $0.id == original.id })
+    current.photos[index].deleted = true
+  }
+  await #expect(throws: FileVaultError.missingSource) {
+    try await repository.beginReplacement(
+      accountId: account,
+      photoId: retry,
+      filename: "lost.jpg",
+      publicConsent: true
+    )
+  }
+  await #expect(throws: ValidationError.self) {
+    try await repository.addPhoto(accountId: account, photo: replacement, publicConsent: true)
+  }
+  #expect(try await store.read(accountId: account).operations.isEmpty)
+}
+
+@Test
+func missingReplacementAndLargerDerivedPhotoKeepTheOriginal() async throws {
+  let directory = try temporaryDirectory()
+  defer { try? FileManager.default.removeItem(at: directory) }
+  let vault = try FileVault(root: directory)
+  let state = workspaceWithPhotos()
+  let account = state.account.id
+  let original = state.photos[0]
+  let source = try #require(original.source)
+  let fixture = Fixtures.directory("images").appendingPathComponent("quadrants-rgb.heic")
+  try await vault.write(
+    Data(contentsOf: fixture),
+    relativePath: source.relativePath,
+    accountId: account
+  )
+  let store = try CoreDataWorkspaceStore(url: nil)
+  try await store.insert(state)
+  let importer = PhotoImportService(store: store, vault: vault)
+  await #expect(throws: FileVaultError.missingSource) {
+    try await importer.replace(
+      FixturePhotoSource(filename: "missing.jpg", fails: false),
+      accountId: account,
+      photoId: UUID(),
+      maxBytes: 25000000
+    )
+  }
+  // The recorded size is only 10 bytes. No JPEG can be a smaller replacement.
+  await #expect(throws: ValidationError.self) {
+    try await importer.makeSmallerCopy(
+      accountId: account,
+      photoId: original.id,
+      maxBytes: 25000000,
+      maxDimension: 32
+    )
+  }
+  #expect(try await store.read(accountId: account).photos.count == state.photos.count)
+  #expect(
+    try await vault.read(source.relativePath, accountId: account) == Data(contentsOf: fixture)
+  )
+}

@@ -16,14 +16,18 @@ struct AppEnvironment: Sendable {
   var activeAccountId: UUID?
 
   @MainActor
-  static func system(testing: Bool) throws -> Self {
+  static func system(
+    testing: Bool,
+    bundle: Bundle = .main,
+    defaults: UserDefaults = .standard
+  ) throws -> Self {
     guard
       let apiURL = URL(
-        string: Bundle.main.object(forInfoDictionaryKey: "PinVoyagerAPIOrigin") as? String
+        string: bundle.object(forInfoDictionaryKey: "PinVoyagerAPIOrigin") as? String
           ?? "https://pinvoyager.com"
       ),
       let webURL = URL(
-        string: Bundle.main.object(forInfoDictionaryKey: "PinVoyagerWebOrigin") as? String
+        string: bundle.object(forInfoDictionaryKey: "PinVoyagerWebOrigin") as? String
           ?? "https://pinvoyager.com"
       )
     else { throw OriginError.invalid }
@@ -58,7 +62,7 @@ struct AppEnvironment: Sendable {
       ),
       transport: transport,
       transfers: .shared,
-      activeAccountId: UserDefaults.standard.string(forKey: "activeAccountId").flatMap(
+      activeAccountId: defaults.string(forKey: "activeAccountId").flatMap(
         UUID.init(uuidString:)
       )
     )

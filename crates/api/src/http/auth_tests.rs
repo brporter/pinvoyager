@@ -1,11 +1,28 @@
 use super::*;
 
-struct MislabelledProvider;
+struct MislabelledProvider(ProviderKind);
 
 #[async_trait::async_trait]
 impl crate::auth::AuthProvider for MislabelledProvider {
     fn kind(&self) -> ProviderKind {
-        ProviderKind::Google
+        self.0
+    }
+
+    fn supports_native_apple(&self) -> bool {
+        self.0 == ProviderKind::Apple
+    }
+
+    async fn exchange_native_apple(
+        &self,
+        _code: &str,
+        _nonce: &str,
+        _subject: Option<&str>,
+    ) -> Result<VerifiedIdentity, AuthError> {
+        Ok(VerifiedIdentity {
+            provider: ProviderKind::Google,
+            subject: "mislabelled-subject".into(),
+            avatar_url: None,
+        })
     }
 
     fn authorize(&self) -> Result<crate::auth::provider::AuthorizationRedirect, AuthError> {
@@ -273,7 +290,7 @@ async fn callback_rejects_an_identity_labelled_as_another_provider(pool: sqlx::P
         std::sync::Arc::new(config),
         crate::auth::ProviderRegistry::for_test(
             ProviderKind::Google,
-            Box::new(MislabelledProvider),
+            Box::new(MislabelledProvider(ProviderKind::Google)),
         ),
         crate::photos::worker::VariantQueue::detached(),
     );
@@ -721,4 +738,91 @@ async fn provider_signin_never_grants_administration(pool: sqlx::PgPool) {
 fn linking_conflict_offers_an_existing_account_instead_of_unlinking() {
     assert!(ALREADY_LINKED.contains("Sign in to the account that already uses this identity."));
     assert!(!ALREADY_LINKED.contains("unlink"));
+}
+
+#[sqlx::test]
+async fn native_deletion_attempt_rejects_wrong_provider_subject_and_used_attempt(
+    sql_pool: sqlx::PgPool,
+) {
+    let state = super::super::tests::test_state_with_pool(sql_pool);
+    let user = crate::db::repo::users::create(&state.pool, None, None)
+        .await
+        .expect("user");
+    let id = uuid::Uuid::now_v7();
+    sqlx::query("INSERT INTO native_auth_attempts(id,provider,mode,app_state,challenge,callback_identifier,user_id,started_at,expires_at) VALUES($1,'google','reauth_delete','state','challenge','pinvoyager',$2,now(),now()+interval '5 minutes')")
+        .bind(id).bind(user.id).execute(&state.pool).await.expect("native attempt");
+    let mut identity = VerifiedIdentity {
+        provider: ProviderKind::Apple,
+        subject: "account".into(),
+        avatar_url: None,
+    };
+    assert!(
+        native::reauth_subject(&state, id, ProviderKind::Apple)
+            .await
+            .is_err()
+    );
+    assert!(
+        native::complete_verified(&state, id, &identity)
+            .await
+            .is_err()
+    );
+    identity.provider = ProviderKind::Google;
+    assert!(
+        native::complete_verified(&state, id, &identity)
+            .await
+            .is_err()
+    );
+    sqlx::query("UPDATE native_auth_attempts SET mode='sign_in', redeemed_at=now() WHERE id=$1")
+        .bind(id)
+        .execute(&state.pool)
+        .await
+        .expect("attempt redeemed before handoff");
+    assert!(
+        native::complete_verified(&state, id, &identity)
+            .await
+            .is_err()
+    );
+    let pending: bool =
+        sqlx::query_scalar("SELECT handoff_hash IS NULL FROM native_auth_attempts WHERE id=$1")
+            .bind(id)
+            .fetch_one(&state.pool)
+            .await
+            .expect("handoff");
+    assert!(pending);
+}
+
+#[sqlx::test]
+async fn native_apple_rejects_a_mislabelled_identity_before_issuing_a_handoff(pool: sqlx::PgPool) {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use sha2::{Digest as _, Sha256};
+    use tower::ServiceExt as _;
+
+    let mut state = super::super::tests::test_state_with_pool(pool);
+    state.providers = std::sync::Arc::new(crate::auth::ProviderRegistry::for_test(
+        ProviderKind::Apple,
+        Box::new(MislabelledProvider(ProviderKind::Apple)),
+    ));
+    let id = uuid::Uuid::now_v7();
+    let verifier = "v".repeat(43);
+    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+    sqlx::query("INSERT INTO native_auth_attempts(id,provider,mode,app_state,challenge,callback_identifier,started_at,expires_at,apple_nonce) VALUES($1,'apple','sign_in','state',$2,'pinvoyager',now(),now()+interval '5 minutes','nonce')")
+        .bind(id).bind(challenge).execute(&state.pool).await.expect("Apple attempt");
+    let request = axum::http::Request::post("/auth/native/apple/complete")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(
+            serde_json::json!({
+                "attempt_id":id, "state":"state", "verifier":verifier, "authorization_code":"test"
+            })
+            .to_string(),
+        ))
+        .expect("request");
+    let response = native::routes()
+        .with_state(state.clone())
+        .oneshot(request)
+        .await
+        .expect("response");
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let rejected: bool = sqlx::query_scalar("SELECT apple_nonce IS NULL AND handoff_hash IS NULL AND user_id IS NULL FROM native_auth_attempts WHERE id=$1")
+        .bind(id).fetch_one(&state.pool).await.expect("attempt");
+    assert!(rejected);
 }

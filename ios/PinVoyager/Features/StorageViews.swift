@@ -7,35 +7,17 @@ struct StorageSettingsSections: View {
   private var model
 
   @State
-  private var usage = StorageBreakdown()
-
-  @State
-  private var confirmCleanup = false
-
-  @State
-  private var changePreference = false
-
-  private var keepOriginals: Bool { (model.workspace?.policy ?? model.guestPolicy).keepOriginals }
+  private var storage = StorageSettingsPresentation()
 
   var body: some View {
     Section("Storage") {
-      LabeledContent("Unsynced photos", value: size(usage.unsyncedPhotos))
-      LabeledContent("Kept originals", value: size(usage.keptOriginals))
-      LabeledContent("Offline voyages", value: size(usage.offlineVoyages))
-      LabeledContent("Temporary image cache", value: size(usage.temporaryImageCache))
+      LabeledContent("Unsynced photos", value: size(storage.usage.unsyncedPhotos))
+      LabeledContent("Kept originals", value: size(storage.usage.keptOriginals))
+      LabeledContent("Offline voyages", value: size(storage.usage.offlineVoyages))
+      LabeledContent("Temporary image cache", value: size(storage.usage.temporaryImageCache))
       Toggle(
         "Keep uploaded originals on this device",
-        isOn: Binding(
-          get: { keepOriginals },
-          set: { keep in
-            if keep {
-              Task { await setKeepOriginals(true) }
-            } else {
-              changePreference = true
-              confirmCleanup = true
-            }
-          }
-        )
+        isOn: storage.keepOriginals(model: model)
       )
       Text(
         "Pending, failed and uncertain photos are kept. Cleanup requires a ready server photo and a verified local owner copy. The server cannot return your original uploads."
@@ -43,38 +25,25 @@ struct StorageSettingsSections: View {
       .font(.footnote)
       if model.workspace != nil {
         NavigationLink("Manage downloads", value: SceneDestination.downloads)
-        Button("Remove uploaded originals") {
-          changePreference = false
-          confirmCleanup = true
-        }
+        Button("Remove uploaded originals", action: storage.requestManualCleanup)
         NavigationLink("Export local draft", value: SceneDestination.export)
       }
       Button("Clear temporary cache") {
-        Task {
-          do {
-            try await model.client.imageCache?.clear()
-            await refresh()
-          } catch { model.error = error.localizedDescription }
-        }
+        Task { await storage.clearCache(model: model) }
       }
       Text(
         "Local drafts are excluded from automatic cloud backup. Deleting the app or losing the device can lose unsynced work."
       )
       .font(.footnote)
     }
-    .task { await refresh() }
-    .alert("Remove eligible uploaded originals?", isPresented: $confirmCleanup) {
-      Button("Remove eligible originals", role: .destructive) {
-        Task {
-          if changePreference {
-            await setKeepOriginals(false)
-          } else {
-            await model.removeUploadedOriginals()
-          }
-          await refresh()
-        }
-      }
-      Button("Cancel", role: .cancel) {}
+    .task(id: model.activeAccountId) { await storage.refresh(model: model) }
+    .alert("Remove eligible uploaded originals?", isPresented: $storage.confirmCleanup) {
+      Button(
+        "Remove eligible originals",
+        role: .destructive,
+        action: SettingsAction.run(storage.removeOriginals, model: model)
+      )
+      Button("Cancel", role: .cancel, action: storage.cancelCleanup)
     } message: {
       Text(
         "Export originals you want to keep first. Website variants and offline downloads do not contain the original file or its embedded metadata."
@@ -85,20 +54,98 @@ struct StorageSettingsSections: View {
   private func size(_ bytes: Int64) -> String {
     ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
   }
+}
 
-  private func setKeepOriginals(_ keep: Bool) async {
-    let account = model.activeAccountId
-    await model.setPreference(.keepOriginals, value: keep, accountId: account)
+@MainActor
+@Observable
+final class StorageSettingsPresentation {
+  private(set) var usage = StorageBreakdown()
+  var confirmCleanup = false
+  private var changePreference = false
+
+  func keepOriginals(model: AppModel) -> Binding<Bool> {
+    Binding(
+      get: { (model.workspace?.policy ?? model.guestPolicy).keepOriginals },
+      set: { keep in
+        if keep {
+          let account = model.activeAccountId
+          Task { await model.setPreference(.keepOriginals, value: true, accountId: account) }
+        } else {
+          self.requestCleanup(changePreference: true)
+        }
+      }
+    )
   }
 
-  private func refresh() async {
+  func requestManualCleanup() { requestCleanup(changePreference: false) }
+
+  func cancelCleanup() {
+    changePreference = false
+    confirmCleanup = false
+  }
+
+  private func requestCleanup(changePreference: Bool) {
+    self.changePreference = changePreference
+    confirmCleanup = true
+  }
+
+  func removeOriginals(model: AppModel) async {
+    if changePreference {
+      await model.setPreference(.keepOriginals, value: false, accountId: model.activeAccountId)
+    } else {
+      await model.removeUploadedOriginals()
+    }
+    await refresh(model: model)
+  }
+
+  func clearCache(model: AppModel) async {
     do {
-      if let account = model.activeAccountId, let storage = model.storage {
-        usage = try await storage.breakdown(accountId: account)
-      } else {
-        usage.temporaryImageCache = try await model.client.imageCache?.byteCount() ?? 0
-      }
+      try await model.client.imageCache?.clear()
+      await refresh(model: model)
     } catch { model.error = error.localizedDescription }
+  }
+
+  func refresh(model: AppModel) async {
+    let account = model.activeAccountId
+    do {
+      var breakdown = StorageBreakdown()
+      if let account, let storage = model.storage {
+        breakdown = try await storage.breakdown(accountId: account)
+      } else {
+        breakdown.temporaryImageCache = try await model.client.imageCache?.byteCount() ?? 0
+      }
+      guard model.activeAccountId == account, !Task.isCancelled else { return }
+      usage = breakdown
+    } catch {
+      guard model.activeAccountId == account, !Task.isCancelled else { return }
+      usage = StorageBreakdown()
+      model.error = error.localizedDescription
+    }
+  }
+}
+
+@MainActor
+@Observable
+final class DownloadRemoval {
+  private(set) var voyageId: UUID?
+
+  var confirming: Binding<Bool> {
+    Binding(
+      get: { self.voyageId != nil },
+      set: { if !$0 { self.voyageId = nil } }
+    )
+  }
+
+  func request(_ id: UUID) -> () -> Void {
+    { self.voyageId = id }
+  }
+
+  func confirm(model: AppModel) -> () -> Void {
+    {
+      guard let id = self.voyageId else { return }
+      self.voyageId = nil
+      Task { await model.removeOwnerCopy(id) }
+    }
   }
 }
 
@@ -107,27 +154,31 @@ struct ManageDownloadsView: View {
   private var model
 
   @State
-  private var removing: LocalVoyage?
+  private var removal = DownloadRemoval()
 
   var body: some View {
     List {
-      ForEach(model.localVoyages.filter { $0.serverId != nil }) { voyage in
-        Section(voyage.fields.title) {
-          let photos = model.workspace?.photos(for: voyage.id) ?? []
-          let copies = photos.compactMap(\.offlineCopy)
-          Text("\(copies.count) of \(photos.count) photos saved for offline use")
-          if let date = copies.map(\.savedAt).min() {
-            Text("Last saved \(date.formatted())").font(.caption)
+      if let workspace = model.workspace {
+        ForEach(model.localVoyages.filter { $0.serverId != nil }) { voyage in
+          Section(voyage.fields.title) {
+            let photos = workspace.photos(for: voyage.id)
+            let copies = photos.compactMap(\.offlineCopy)
+            Text("\(copies.count) of \(photos.count) photos saved for offline use")
+            if let date = copies.map(\.savedAt).min() {
+              Text("Last saved \(date.formatted())").font(.caption)
+            }
+            Button(
+              model.downloadingVoyages.contains(voyage.id)
+                ? "Downloading" : "Download or resume owner copy"
+            ) {
+              Task { await model.downloadOwnerCopy(voyage.id) }
+            }.disabled(
+              model.offline || !model.signedIn || model.downloadingVoyages.contains(voyage.id)
+            )
+            if !copies.isEmpty {
+              Button("Remove download", role: .destructive, action: removal.request(voyage.id))
+            }
           }
-          Button(
-            model.downloadingVoyages.contains(voyage.id)
-              ? "Downloading" : "Download or resume owner copy"
-          ) {
-            Task { await model.downloadOwnerCopy(voyage.id) }
-          }.disabled(
-            model.offline || !model.signedIn || model.downloadingVoyages.contains(voyage.id)
-          )
-          if !copies.isEmpty { Button("Remove download", role: .destructive) { removing = voyage } }
         }
       }
       Text(
@@ -137,16 +188,10 @@ struct ManageDownloadsView: View {
     }.navigationTitle("Manage downloads")
       .confirmationDialog(
         "Remove this voyage's offline download?",
-        isPresented: Binding(
-          get: { removing != nil },
-          set: { if !$0 { removing = nil } }
-        ),
+        isPresented: removal.confirming,
         titleVisibility: .visible
       ) {
-        Button("Remove download", role: .destructive) {
-          if let voyage = removing { Task { await model.removeOwnerCopy(voyage.id) } }
-          removing = nil
-        }
+        Button("Remove download", role: .destructive, action: removal.confirm(model: model))
       } message: {
         Text(
           "Imported originals and website photos are kept. Connect again to download another owner copy."
@@ -204,20 +249,16 @@ struct ExportVoyageView: View {
   let voyageId: UUID
 
   @State
-  private var preview: FileVault.ExportPreview?
+  private var export: VoyageExport
 
-  @State
-  private var export: URL?
-
-  @State
-  private var exporting = false
-
-  @State
-  private var preparing = false
+  init(voyageId: UUID, export: VoyageExport = VoyageExport()) {
+    self.voyageId = voyageId
+    _export = State(initialValue: export)
+  }
 
   var body: some View {
     Form {
-      if let preview {
+      if let preview = export.preview {
         LabeledContent("Original files included", value: String(preview.includedFiles))
         LabeledContent(
           "Original bytes",
@@ -237,27 +278,44 @@ struct ExportVoyageView: View {
             ).font(.footnote)
           }
         }
-        Button("Prepare export of local work") { Task { await prepare() } }.disabled(preparing)
+        Button("Prepare export of local work") {
+          Task { await export.prepare(model: model, voyageId: voyageId) }
+        }.disabled(export.preparing)
       }
-      if preparing { ProgressView("Preparing export") }
-      if let export {
+      if export.preparing { ProgressView("Preparing export") }
+      if let export = export.archive {
         ShareLink("Export local work", item: export)
-        Button("Save export to Files") { exporting = true }
+        Button("Save export to Files", action: self.export.saveToFiles)
       }
     }.navigationTitle("Export voyage")
-      .task {
-        guard let workspace = model.workspace else { return }
-        do { preview = try await model.vault?.exportPreview(workspace, voyageId: voyageId) } catch {
-          model.error = error.localizedDescription
+      .task { await export.load(model: model, voyageId: voyageId) }
+      .sheet(isPresented: $export.savingToFiles) {
+        if let archive = export.archive {
+          ExportFilesPicker(url: archive) { _ in export.savingToFiles = false }
         }
       }
-      .sheet(isPresented: $exporting) {
-        if let export { ExportFilesPicker(url: export) { _ in exporting = false } }
-      }
+  }
+}
+
+@MainActor
+@Observable
+final class VoyageExport {
+  var savingToFiles = false
+
+  func saveToFiles() { savingToFiles = true }
+  private(set) var preview: FileVault.ExportPreview?
+  private(set) var archive: URL?
+  private(set) var preparing = false
+
+  func load(model: AppModel, voyageId: UUID) async {
+    guard let workspace = model.workspace else { return }
+    do { preview = try await model.vault?.exportPreview(workspace, voyageId: voyageId) } catch {
+      model.error = error.localizedDescription
+    }
   }
 
-  private func prepare() async {
-    guard let workspace = model.workspace, let vault = model.vault else { return }
+  func prepare(model: AppModel, voyageId: UUID) async {
+    guard !preparing, let workspace = model.workspace, let vault = model.vault else { return }
     preparing = true
     defer { preparing = false }
     do {
@@ -267,7 +325,7 @@ struct ExportVoyageView: View {
         destination: URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
           .appendingPathComponent("PinVoyager-export")
       )
-      export = url
+      archive = url
     } catch { model.error = error.localizedDescription }
   }
 }

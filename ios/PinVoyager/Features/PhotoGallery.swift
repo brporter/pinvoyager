@@ -8,6 +8,7 @@ final class GalleryNavigation {
   private(set) var ids: [UUID]
   private(set) var selectedId: UUID?
   var zoomed = false
+  var showingInformation = false
 
   var index: Int { ids.firstIndex { $0 == selectedId } ?? 0 }
 
@@ -16,10 +17,40 @@ final class GalleryNavigation {
     self.selectedId = selectedId.flatMap { ids.contains($0) ? $0 : nil } ?? ids.first
   }
 
+  var selection: Binding<UUID?> {
+    Binding(get: { self.selectedId }, set: { if let id = $0 { self.select(id) } })
+  }
+
+  func zoom(for id: UUID) -> Binding<Bool> {
+    Binding(
+      get: { self.selectedId == id && self.zoomed },
+      set: { if self.selectedId == id { self.zoomed = $0 } }
+    )
+  }
+
   func select(_ id: UUID) {
     guard ids.contains(id), id != selectedId else { return }
     selectedId = id
     zoomed = false
+  }
+
+  func previous() { move(-1) }
+  func next() { move(1) }
+  func showInformation() { showingInformation = true }
+  func hideInformation() { showingInformation = false }
+
+  func thumbnailAction(_ id: UUID) -> () -> Void { { self.select(id) } }
+
+  func informationAction(
+    _ id: UUID,
+    perform: @escaping (UUID) -> Void,
+    dismiss: @escaping () -> Void
+  ) -> () -> Void {
+    {
+      self.hideInformation()
+      perform(id)
+      dismiss()
+    }
   }
 
   func move(_ amount: Int) {
@@ -55,12 +86,10 @@ struct PhotoGallery<ImageContent: View, Thumbnail: View, Information: View>: Vie
   @State
   private var navigation: GalleryNavigation
 
-  @State
-  private var info = false
-
   init(
     ids: [UUID],
     selectedId: UUID?,
+    navigation: GalleryNavigation? = nil,
     report: ((UUID) -> Void)? = nil,
     @ViewBuilder image: @escaping (UUID, Bool, Binding<Bool>) -> ImageContent,
     @ViewBuilder thumbnail: @escaping (UUID) -> Thumbnail,
@@ -75,10 +104,14 @@ struct PhotoGallery<ImageContent: View, Thumbnail: View, Information: View>: Vie
     self.showOnMap = showOnMap
     self.canShowOnMap = canShowOnMap
     self.report = report
-    _navigation = State(initialValue: GalleryNavigation(ids: ids, selectedId: selectedId))
+    _navigation = State(
+      initialValue: navigation ?? GalleryNavigation(ids: ids, selectedId: selectedId)
+    )
   }
 
   var body: some View {
+    @Bindable
+    var navigation = navigation
     NavigationStack {
       ScrollView(.horizontal) {
         LazyHStack(spacing: 0) {
@@ -86,10 +119,7 @@ struct PhotoGallery<ImageContent: View, Thumbnail: View, Information: View>: Vie
             image(
               id,
               navigation.selectedId == id,
-              Binding(
-                get: { navigation.selectedId == id && navigation.zoomed },
-                set: { if navigation.selectedId == id { navigation.zoomed = $0 } }
-              )
+              navigation.zoom(for: id)
             )
             .containerRelativeFrame([.horizontal, .vertical])
             .id(id)
@@ -97,52 +127,58 @@ struct PhotoGallery<ImageContent: View, Thumbnail: View, Information: View>: Vie
         }.scrollTargetLayout()
       }
       .scrollTargetBehavior(.paging)
-      .scrollPosition(
-        id: Binding(
-          get: { navigation.selectedId },
-          set: { if let id = $0 { navigation.select(id) } }
-        )
-      )
+      .scrollPosition(id: navigation.selection)
       .scrollIndicators(.hidden)
       .scrollDisabled(navigation.zoomed)
       .background(.black)
       .safeAreaInset(edge: .bottom) { thumbnails }
       .navigationTitle(ids.isEmpty ? "No photos" : "\(navigation.index + 1) of \(ids.count)")
       .toolbar {
-        ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } }
+        ToolbarItem(placement: .cancellationAction) {
+          Button("Close", action: dismiss.callAsFunction)
+        }
         ToolbarItem(placement: .primaryAction) {
-          Button("Info", systemImage: "info.circle") { info = true }.disabled(ids.isEmpty)
+          Button("Info", systemImage: "info.circle", action: navigation.showInformation)
+            .disabled(ids.isEmpty)
         }
         ToolbarItemGroup(placement: .bottomBar) {
-          Button("Previous", systemImage: "chevron.left") { navigation.move(-1) }.disabled(
+          Button("Previous", systemImage: "chevron.left", action: navigation.previous).disabled(
             navigation.index == 0
           )
           Spacer()
-          Button("Next", systemImage: "chevron.right") { navigation.move(1) }.disabled(
+          Button("Next", systemImage: "chevron.right", action: navigation.next).disabled(
             navigation.index >= ids.count - 1
           )
         }
       }
-      .sheet(isPresented: $info) {
+      .sheet(isPresented: $navigation.showingInformation) {
         if let id = navigation.selectedId {
           NavigationStack {
             Form {
               information(id)
               if canShowOnMap(id), let showOnMap {
-                Button("Show on map") {
-                  info = false
-                  showOnMap(id)
-                  dismiss()
-                }
+                Button(
+                  "Show on map",
+                  action: navigation.informationAction(
+                    id,
+                    perform: showOnMap,
+                    dismiss: dismiss.callAsFunction
+                  )
+                )
               }
               if let report {
-                Button("Report photo") {
-                  info = false
-                  report(id)
-                  dismiss()
-                }
+                Button(
+                  "Report photo",
+                  action: navigation.informationAction(
+                    id,
+                    perform: report,
+                    dismiss: dismiss.callAsFunction
+                  )
+                )
               }
-            }.navigationTitle("Photo information").toolbar { Button("Done") { info = false } }
+            }.navigationTitle("Photo information").toolbar {
+              Button("Done", action: navigation.hideInformation)
+            }
           }.presentationDetents([.medium, .large])
         }
       }
@@ -154,9 +190,7 @@ struct PhotoGallery<ImageContent: View, Thumbnail: View, Information: View>: Vie
       ScrollView(.horizontal) {
         LazyHStack(spacing: 8) {
           ForEach(Array(ids.enumerated()), id: \.element) { index, id in
-            Button {
-              navigation.select(id)
-            } label: {
+            Button(action: navigation.thumbnailAction(id)) {
               thumbnail(id).frame(width: 56, height: 56).clipShape(
                 RoundedRectangle(cornerRadius: 6)
               )
@@ -187,6 +221,7 @@ struct OwnerGallery: View {
   let voyageId: UUID
   let selectedId: UUID
   var members: Set<UUID>?
+  var navigation: GalleryNavigation?
   var showOnMap: ((UUID) -> Void)?
 
   private var photos: [LocalPhoto] {
@@ -194,65 +229,92 @@ struct OwnerGallery: View {
   }
 
   var body: some View {
-    PhotoGallery(ids: photos.map(\.id), selectedId: selectedId) { id, selected, zoomed in
-      if let photo = photos.first(where: { $0.id == id }) {
-        VStack {
-          if let remote = photo.serverId, photo.source == nil, photo.offlineCopy == nil {
-            RemoteOwnerGalleryImage(
-              photo: photo,
-              remoteId: remote,
-              selected: selected,
-              zoomed: zoomed
-            )
-          } else {
-            LocalPhotoImage(
-              photo: photo,
-              fullSize: true,
-              selected: selected,
-              onZoomChanged: { zoomed.wrappedValue = $0 }
-            )
-          }
-          Text(
-            photo.source != nil
-              ? "Original saved on this iPhone"
-              : photo.offlineCopy != nil ? "Downloaded owner copy" : "Website photo"
-          ).font(.caption)
-          if let coordinate = photo.coordinate {
+    PhotoGallery(
+      ids: photos.map(\.id),
+      selectedId: selectedId,
+      navigation: navigation,
+      image: {
+        id,
+        selected,
+        zoomed in
+        if let photo = photos.first(where: { $0.id == id }) {
+          VStack {
+            if let remote = photo.serverId, photo.source == nil, photo.offlineCopy == nil {
+              RemoteOwnerGalleryImage(
+                photo: photo,
+                remoteId: remote,
+                selected: selected,
+                zoomed: zoomed
+              )
+            } else {
+              LocalPhotoImage(
+                photo: photo,
+                fullSize: true,
+                selected: selected,
+                onZoomChanged: zoomed.updateGalleryZoom
+              )
+            }
             Text(
-              "Private recorded location: \(coordinate.latitude.formatted()), \(coordinate.longitude.formatted())"
+              photo.source != nil
+                ? "Original saved on this iPhone"
+                : photo.offlineCopy != nil ? "Downloaded owner copy" : "Website photo"
             ).font(.caption)
+            if let coordinate = photo.coordinate {
+              Text(
+                "Private recorded location: \(coordinate.latitude.formatted()), \(coordinate.longitude.formatted())"
+              ).font(.caption)
+            }
           }
         }
-      }
-    } thumbnail: { id in
-      if let photo = photos.first(where: { $0.id == id }) {
-        if let remote = photo.serverId, photo.source == nil, photo.offlineCopy == nil {
-          RemoteImage(path: "/api/photos/\(remote)/thumb", accountId: model.activeAccountId)
-        } else {
-          LocalPhotoImage(photo: photo)
+      },
+      thumbnail: { id in
+        if let photo = photos.first(where: { $0.id == id }) {
+          if let remote = photo.serverId, photo.source == nil, photo.offlineCopy == nil {
+            RemoteImage(path: "/api/photos/\(remote)/thumb", accountId: model.activeAccountId)
+          } else {
+            LocalPhotoImage(photo: photo)
+          }
         }
-      }
-    } information: { id in
-      if let photo = photos.first(where: { $0.id == id }) {
-        LabeledContent("Filename", value: photo.filename)
-        LabeledContent("Dimensions", value: "\(photo.width) × \(photo.height)")
-        LabeledContent("Upload state", value: photo.transfer.label)
-        if let date = photo.capturedAt { LabeledContent("Captured", value: date) }
-        if let coordinate = photo.coordinate {
-          LabeledContent(
-            "Exact location — private metadata",
-            value: "\(coordinate.latitude.formatted()), \(coordinate.longitude.formatted())"
-          )
-        } else {
-          Text("No recorded location")
+      },
+      information: { id in
+        if let photo = photos.first(where: { $0.id == id }) {
+          OwnerPhotoInformation(photo: photo)
         }
+      },
+      showOnMap: showOnMap,
+      canShowOnMap: { id in
+        photos.first { $0.id == id }?.coordinate != nil
       }
-    } showOnMap: {
-      showOnMap?($0)
-    } canShowOnMap: { id in
-      photos.first { $0.id == id }?.coordinate != nil
+    )
+  }
+}
+
+struct OwnerPhotoInformation: View {
+  let photo: LocalPhoto
+
+  var body: some View {
+    LabeledContent("Filename", value: photo.filename)
+    LabeledContent("Dimensions", value: "\(photo.width) × \(photo.height)")
+    LabeledContent("Upload state", value: photo.transfer.label)
+    if let date = photo.capturedAt { LabeledContent("Captured", value: date) }
+    location
+  }
+
+  @ViewBuilder
+  private var location: some View {
+    if let coordinate = photo.coordinate {
+      LabeledContent(
+        "Exact location — private metadata",
+        value: "\(coordinate.latitude.formatted()), \(coordinate.longitude.formatted())"
+      )
+    } else {
+      Text("No recorded location")
     }
   }
+}
+
+extension Binding where Value == Bool {
+  func updateGalleryZoom(_ value: Bool) { wrappedValue = value }
 }
 
 private struct RemoteOwnerGalleryImage: View {
@@ -266,7 +328,7 @@ private struct RemoteOwnerGalleryImage: View {
       displayPath: "/api/photos/\(remoteId)/display",
       fullPath: "/api/photos/\(remoteId)/full",
       selected: selected,
-      onZoomChanged: { zoomed.wrappedValue = $0 }
+      onZoomChanged: zoomed.updateGalleryZoom
     )
   }
 }

@@ -5,9 +5,6 @@ struct RootView: View {
   @Bindable
   var model: AppModel
 
-  @Environment(\.horizontalSizeClass)
-  private var sizeClass
-
   @State
   private var router = SceneRouter()
 
@@ -17,11 +14,43 @@ struct RootView: View {
   @State
   private var restored = false
 
-  @SceneStorage("routes.v1")
-  private var savedRoutes = Data()
+  @SceneStorage
+  private var savedRoutes: Data
 
-  @AppStorage("activeAccountId")
-  private var savedAccount = ""
+  @AppStorage
+  private var savedAccount: String
+
+  init(model: AppModel) {
+    self.model = model
+    _savedRoutes = SceneStorage(wrappedValue: Data(), "routes.v1")
+    _savedAccount = AppStorage(wrappedValue: "", "activeAccountId")
+  }
+
+  var body: SceneContent {
+    SceneContent(
+      model: model,
+      router: router,
+      window: window,
+      restored: $restored,
+      savedRoutes: $savedRoutes,
+      savedAccount: $savedAccount
+    )
+  }
+}
+
+struct SceneContent: View {
+  let model: AppModel
+  @Bindable
+  var router: SceneRouter
+  let window: WindowContext
+  @Binding
+  var restored: Bool
+  @Binding
+  var savedRoutes: Data
+  @Binding
+  var savedAccount: String
+  @Environment(\.horizontalSizeClass)
+  private var sizeClass
 
   var body: some View {
     VStack(spacing: 0) {
@@ -29,16 +58,8 @@ struct RootView: View {
       Group {
         if sizeClass == .regular {
           NavigationSplitView {
-            List(AppTab.allCases, id: \.self) { tab in
-              Button {
-                router.selectedTab = tab
-              } label: {
-                Label(tab.title, systemImage: tab.symbol)
-              }
-              .listRowBackground(
-                router.selectedTab == tab ? Color.accentColor.opacity(0.12) : .clear
-              )
-            }.navigationTitle("PinVoyager")
+            List(AppTab.allCases, id: \.self, rowContent: tabRow)
+              .navigationTitle("PinVoyager")
           } detail: {
             destination(router.selectedTab)
           }
@@ -53,67 +74,25 @@ struct RootView: View {
         }
       }
     }
+    .sheet(isPresented: $router.showingSignIn, onDismiss: signedIn, content: signIn)
+    .sheet(isPresented: $router.showingNameSetup, onDismiss: named, content: setupName)
     .sheet(
-      isPresented: $router.showingSignIn,
-      onDismiss: {
-        if model.signedIn {
-          Task { await router.resumePendingRoute(model: model) }
-        } else {
-          router.cancelAuthentication()
-        }
-      }
-    ) { SignInView() }
-    .sheet(
-      isPresented: $router.showingNameSetup,
-      onDismiss: {
-        if model.workspace?.account.profile.displayName != nil {
-          Task { await router.resumePendingRoute(model: model) }
-        } else {
-          router.cancelAuthentication()
-        }
-      }
-    ) {
-      NavigationStack { DisplayNameView(initialSetup: true) }
-    }
-    .sheet(isPresented: $router.showingCreation, onDismiss: router.creationDismissed) {
-      VoyageEditor()
-    }
+      isPresented: $router.showingCreation,
+      onDismiss: router.creationDismissed,
+      content: editor
+    )
     .alert(
       "Could not complete this action",
-      isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } })
+      isPresented: showingError
     ) {
-      Button("OK") { model.error = nil }
+      Button("OK", action: clearError)
     } message: {
       Text(model.error ?? "")
     }
-    .onChange(of: router.restorationData(accountId: model.activeAccountId)) { _, value in
-      if restored { savedRoutes = value }
-    }
-    .onChange(of: model.activeAccountId) { previous, next in
-      savedAccount = next?.uuidString ?? ""
-      router.accountChanged(from: previous, to: next)
-    }
-    .onAppear {
-      guard !restored else { return }
-      #if DEBUG
-        if AppBootstrap.isUITesting {
-          DevelopmentFixtures.restoreNavigation(
-            router,
-            savedRoutes: savedRoutes,
-            workspace: model.workspace
-          )
-        } else {
-          router.restore(savedRoutes, workspace: model.workspace)
-        }
-      #else
-        router.restore(savedRoutes, workspace: model.workspace)
-      #endif
-      restored = true
-      if router.pendingRoute != nil, model.workspace != nil {
-        Task { await router.resumePendingRoute(model: model) }
-      }
-    }
-    .onOpenURL { url in Task { await router.handle(url, model: model) } }
+    .onChange(of: router.restorationData(accountId: model.activeAccountId), saveRoutes)
+    .onChange(of: model.activeAccountId, accountChanged)
+    .onAppear { restore(testing: AppBootstrap.isUITesting) }
+    .onOpenURL(perform: open)
     .task { if !AppBootstrap.isUITesting { await model.activate() } }
     .environment(model)
     .environment(router)
@@ -121,19 +100,83 @@ struct RootView: View {
     .background(WindowAccessor(context: window).frame(width: 0, height: 0))
   }
 
+  func tabRow(_ tab: AppTab) -> some View {
+    Button(action: select(tab)) {
+      Label(tab.title, systemImage: tab.symbol)
+    }
+    .listRowBackground(router.selectedTab == tab ? Color.accentColor.opacity(0.12) : .clear)
+  }
+
+  func select(_ tab: AppTab) -> () -> Void { { router.selectedTab = tab } }
+
+  func signIn() -> SignInView { SignInView() }
+  func editor() -> VoyageEditor { VoyageEditor() }
+
+  func setupName() -> some View {
+    NavigationStack { DisplayNameView(initialSetup: true) }
+  }
+
+  func signedIn() { finishAuthentication(model.signedIn) }
+
+  func named() { finishAuthentication(model.workspace?.account.profile.displayName != nil) }
+
+  private func finishAuthentication(_ accepted: Bool) {
+    guard accepted else {
+      router.cancelAuthentication()
+      return
+    }
+    Task { await router.resumePendingRoute(model: model) }
+  }
+
+  var showingError: Binding<Bool> {
+    Binding(get: { model.error != nil }, set: { if !$0 { clearError() } })
+  }
+
+  func clearError() { model.error = nil }
+
+  func saveRoutes(_ previous: Data, _ value: Data) {
+    if restored { savedRoutes = value }
+  }
+
+  func accountChanged(_ previous: UUID?, _ next: UUID?) {
+    savedAccount = next?.uuidString ?? ""
+    router.accountChanged(from: previous, to: next)
+  }
+
+  func restore(testing: Bool) {
+    guard !restored else { return }
+    #if DEBUG
+      if testing {
+        DevelopmentFixtures.restoreNavigation(
+          router,
+          savedRoutes: savedRoutes,
+          workspace: model.workspace
+        )
+      } else {
+        router.restore(savedRoutes, workspace: model.workspace)
+      }
+    #else
+      router.restore(savedRoutes, workspace: model.workspace)
+    #endif
+    restored = true
+    if router.pendingRoute != nil, model.workspace != nil { finishAuthentication(true) }
+  }
+
+  func open(_ url: URL) {
+    Task { await router.handle(url, model: model) }
+  }
+
   @ViewBuilder
   private var connectionBanner: some View {
     if let banner {
-      Button {
-        router.selectedTab = .sync
-      } label: {
+      Button(action: select(.sync)) {
         Label(banner, systemImage: model.offline ? "wifi.slash" : "info.circle")
           .font(.footnote).frame(maxWidth: .infinity, minHeight: 44).padding(.horizontal)
       }.background(.thinMaterial)
     }
   }
 
-  private var banner: String? {
+  var banner: String? {
     if model.offline { return "Offline — changes stay on this iPhone" }
     if model.workspace?.account.access == .requiresSignIn { return "Sign in to resume syncing" }
     if case .cellular = model.network, model.workspace?.policy.wifiOnly == true {
@@ -160,12 +203,12 @@ struct RootView: View {
         case .sync: SyncView()
         case .account: AccountView()
         }
-      }.navigationDestination(for: SceneDestination.self) { accountDestination($0) }
+      }.navigationDestination(for: SceneDestination.self, destination: accountDestination)
     }.id(tab)
   }
 
   @ViewBuilder
-  private func accountDestination(_ destination: SceneDestination) -> some View {
+  func accountDestination(_ destination: SceneDestination) -> some View {
     switch destination {
     case .voyage(let id): RemoteVoyageView(id: id)
     case .profile(let identifier): ProfileView(identifier: identifier)

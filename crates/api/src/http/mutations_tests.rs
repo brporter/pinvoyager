@@ -94,3 +94,42 @@ fn serialization_failures_propagate_and_empty_outcomes_preserve_resource_identit
     assert_eq!(outcome.target_id, id);
     assert!(outcome.body.is_empty());
 }
+
+#[sqlx::test]
+async fn web_preconditions_without_a_native_key_commit_without_a_receipt(pool: sqlx::PgPool) {
+    let state = super::super::tests::test_state_with_pool(pool);
+    let user = crate::db::repo::users::create(&state.pool, None, None)
+        .await
+        .expect("owner");
+    let mut headers = HeaderMap::new();
+    headers.insert(header::IF_MATCH, "\"v:7\"".parse().expect("revision"));
+    assert!(conditional(&headers));
+    let request = Request {
+        method: "PATCH",
+        path: "/api/voyages/example".into(),
+        payload: json!({}),
+        requires_revision: true,
+    };
+    let reply = run::<AppError>(&state, user.id, &headers, request, async |_, revision| {
+        assert_eq!(revision, Some(7));
+        let voyage = Uuid::now_v7();
+        Outcome::json(
+            StatusCode::OK,
+            voyage,
+            voyage,
+            "voyage",
+            8,
+            json!({"revision":"8"}),
+        )
+    })
+    .await
+    .expect("conditional change");
+    assert_eq!(reply.status(), StatusCode::OK);
+    let receipts: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM native_operations WHERE account_id=$1")
+            .bind(user.id)
+            .fetch_one(&state.pool)
+            .await
+            .expect("receipt count");
+    assert_eq!(receipts, 0);
+}

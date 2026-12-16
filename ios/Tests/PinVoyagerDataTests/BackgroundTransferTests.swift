@@ -596,3 +596,65 @@ func voyagePauseBetweenTaskCreationAndResumeCancelsOnlyThatTask() async throws {
     }?.source != nil
   )
 }
+
+@Test(arguments: [false, true])
+func ineligibleUploadsStopOnlyWhenPausedOrDeleted(deleted: Bool) async throws {
+  let directory = try temporaryDirectory()
+  defer { try? FileManager.default.removeItem(at: directory) }
+  let driver = StubTransferDriver()
+  let fixture = try await uploadFixture(directory: directory, driver: driver)
+  let account = fixture.workspace.account.id
+  try await fixture.service.submit(
+    operation: fixture.operation,
+    request: fixture.request,
+    workspace: fixture.workspace
+  )
+  let recovery = BackgroundTransferRecovery(
+    store: fixture.store,
+    credentials: TestCredentials(),
+    driver: driver
+  )
+  await recovery.cancelIneligible(accountId: account)
+  #expect(await driver.active.count == 1)
+  try await fixture.store.update(accountId: account) { state in
+    state.voyages[0].uploadsPaused = !deleted
+    let index = try #require(state.photos.firstIndex { $0.id == fixture.workspace.photos[0].id })
+    state.photos[index].deleted = deleted
+  }
+  await recovery.cancelIneligible(accountId: account)
+  #expect(await driver.active.isEmpty)
+  let saved = try await fixture.store.read(accountId: account)
+  #expect(saved.photos.first { $0.id == fixture.workspace.photos[0].id }?.source != nil)
+}
+
+@Test
+func lostConnectionSchedulesOneRetryEvenIfTheSystemRepeatsTheCompletion() async throws {
+  let directory = try temporaryDirectory()
+  defer { try? FileManager.default.removeItem(at: directory) }
+  let driver = StubTransferDriver()
+  let fixture = try await uploadFixture(directory: directory, driver: driver)
+  let account = fixture.workspace.account.id
+  try await fixture.service.submit(
+    operation: fixture.operation,
+    request: fixture.request,
+    workspace: fixture.workspace
+  )
+  let recovery = BackgroundTransferRecovery(
+    store: fixture.store,
+    credentials: TestCredentials(),
+    driver: driver
+  )
+  let task = try #require(await driver.active.first)
+  let lost = TransferCompletion(
+    descriptor: task.descriptor,
+    taskId: task.id,
+    transportError: .networkConnectionLost
+  )
+  let now = Date()
+  for _ in 0..<2 { try await recovery.completed(lost, now: now, randomUnit: 0.5) }
+  let saved = try await fixture.store.read(accountId: account)
+  #expect(saved.operations[0].attempts == 1)
+  #expect(saved.operations[0].state == .uncertain)
+  #expect(saved.operations[0].nextAttempt > now)
+  #expect(saved.photos.first { $0.id == fixture.workspace.photos[0].id }?.source != nil)
+}

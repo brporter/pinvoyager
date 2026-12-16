@@ -39,3 +39,15 @@ it("shows server-armed consent and cancels it without silently unpublishing", as
   );
   expect(await screen.findByText(/already published/)).toBeVisible();
 });
+
+it("clears the warning when a manual publication check succeeds", async () => {
+  const fetch = vi
+    .fn()
+    .mockRejectedValueOnce(new Error("offline"))
+    .mockResolvedValueOnce(Response.json({ intents: [] }));
+  vi.stubGlobal("fetch", fetch);
+  renderScreen(<PublicationPanel voyageId="v1" />);
+  await userEvent.click(await screen.findByRole("button", { name: "Check publication" }));
+  await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+  expect(fetch).toHaveBeenCalledTimes(2);
+});

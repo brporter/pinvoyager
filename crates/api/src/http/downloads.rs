@@ -104,10 +104,7 @@ async fn manifest(
             let path = storage::variant_path(&state.config.photos.storage_root, &hash, kind);
             let (byte_count, sha256) = crate::blocking::run_blocking(move || {
                 let length = std::fs::metadata(&path).map_err(AppError::from_file)?.len();
-                let hash = ContentHash::of_file(&path).map_err(|error| match error {
-                    crate::photos::PhotoError::Storage(error) => AppError::from_file(error),
-                    error => AppError::internal(error),
-                })?;
+                let hash = ContentHash::read_file(&path).map_err(AppError::from_file)?;
                 Ok((length, hash.as_str().to_owned()))
             })
             .await?;

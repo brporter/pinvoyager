@@ -62,6 +62,17 @@ pub(super) async fn sweep(pool: &PgPool, root: &Path) -> AppResult<ScanStats> {
     result.map(|()| stats)
 }
 
+/// A normal delete can win the race between reading a directory entry and
+/// checking its age. Such an entry is no longer a cleanup candidate.
+async fn is_old_content_file(path: &Path, cutoff: SystemTime) -> AppResult<bool> {
+    let Some(metadata) =
+        storage::if_present(tokio::fs::symlink_metadata(path).await).map_err(internal)?
+    else {
+        return Ok(false);
+    };
+    Ok(metadata.is_file() && metadata.modified().map_err(internal)? < cutoff)
+}
+
 async fn scan(
     pool: &PgPool,
     root: &Path,
@@ -72,10 +83,10 @@ async fn scan(
     for tree in ["originals", "variants"] {
         let mut directories = vec![(root.join(tree), 0)];
         while let Some((directory, depth)) = directories.pop() {
-            let metadata = match tokio::fs::symlink_metadata(&directory).await {
-                Ok(metadata) => metadata,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(internal(error)),
+            let Some(metadata) = storage::if_present(tokio::fs::symlink_metadata(&directory).await)
+                .map_err(internal)?
+            else {
+                continue;
             };
             if metadata.file_type().is_symlink() {
                 continue;
@@ -95,12 +106,7 @@ async fn scan(
                 let Some(hash) = content_hash(root, &path, tree) else {
                     continue;
                 };
-                let metadata = match tokio::fs::symlink_metadata(&path).await {
-                    Ok(metadata) => metadata,
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                    Err(error) => return Err(internal(error)),
-                };
-                if metadata.is_file() && metadata.modified().map_err(internal)? < cutoff {
+                if is_old_content_file(&path, cutoff).await? {
                     stats.old_paths += 1;
                     candidates.insert(hash);
                     if candidates.len() == BATCH_LIMIT {
@@ -194,24 +200,17 @@ pub(super) fn remove_older_than(
         // A candidate from the originals tree must not cause removal through a
         // symlink in the sibling variants tree (or either tree's shard folders).
         for directory in path.ancestors().skip(1).take(3) {
-            match std::fs::symlink_metadata(directory) {
-                Ok(metadata) if metadata.is_dir() => {}
-                Ok(_) => continue 'files,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue 'files,
-                Err(error) => return Err(error),
+            if !storage::if_present(std::fs::symlink_metadata(directory))?
+                .is_some_and(|metadata| metadata.is_dir())
+            {
+                continue 'files;
             }
         }
-        let metadata = match std::fs::symlink_metadata(&path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
+        let Some(metadata) = storage::if_present(std::fs::symlink_metadata(&path))? else {
+            continue;
         };
         if metadata.is_file() && metadata.modified()? < cutoff {
-            match std::fs::remove_file(path) {
-                Ok(()) => removed += 1,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
-            }
+            removed += usize::from(storage::if_present(std::fs::remove_file(path))?.is_some());
         }
     }
     Ok(removed)

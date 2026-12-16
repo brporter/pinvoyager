@@ -175,6 +175,38 @@ fn microsoft_token_issuer(token: &str) -> Result<IssuerUrl, AuthError> {
     IssuerUrl::new(MICROSOFT_ISSUER_TEMPLATE.replace("{tenantid}", tenant)).map_err(|_| invalid())
 }
 
+/// A malformed key set during token verification is an authentication failure.
+/// Discovery and cache updates report configuration and provider errors instead.
+fn verification_keys(document: Value) -> Result<CoreJsonWebKeySet, AuthError> {
+    serde_json::from_value(document).map_err(|err| {
+        AuthError::TokenVerification(format!("invalid Microsoft signing keys: {err}"))
+    })
+}
+
+impl CachedMetadata {
+    async fn discover(
+        issuer: IssuerUrl,
+        http: &reqwest::Client,
+        common: bool,
+    ) -> Result<Self, AuthError> {
+        let (metadata, microsoft_jwks) = if common {
+            let (metadata, keys) = discover_microsoft_metadata(&issuer, http).await?;
+            (metadata, Some(keys))
+        } else {
+            let metadata = CoreProviderMetadata::discover_async(issuer, http)
+                .await
+                .map_err(|err| AuthError::Configuration(format!("OIDC discovery failed: {err}")))?;
+            (metadata, None)
+        };
+
+        Ok(Self {
+            metadata,
+            microsoft_jwks,
+            jwks_fetched_at: Instant::now(),
+        })
+    }
+}
+
 impl OidcCore {
     /// Fetches discovery metadata and signing keys for the initial cache.
     pub(crate) async fn discover(
@@ -194,15 +226,7 @@ impl OidcCore {
             .map_err(|error| AuthError::Configuration(error.to_string()))?;
         let http = provider_http_client()?;
 
-        let (metadata, microsoft_jwks) = if common {
-            let (metadata, keys) = discover_microsoft_metadata(&issuer, &http).await?;
-            (metadata, Some(keys))
-        } else {
-            let metadata = CoreProviderMetadata::discover_async(issuer, &http)
-                .await
-                .map_err(|err| AuthError::Configuration(format!("OIDC discovery failed: {err}")))?;
-            (metadata, None)
-        };
+        let metadata = CachedMetadata::discover(issuer, &http, common).await?;
 
         Ok(Self {
             kind,
@@ -213,11 +237,7 @@ impl OidcCore {
             scopes,
             extra_authorize_params,
             http,
-            metadata: RwLock::new(CachedMetadata {
-                metadata,
-                microsoft_jwks,
-                jwks_fetched_at: Instant::now(),
-            }),
+            metadata: RwLock::new(metadata),
         })
     }
 
@@ -265,10 +285,7 @@ impl OidcCore {
             })
             .cloned()
             .collect();
-        let jwks =
-            serde_json::from_value(serde_json::json!({"keys": matching})).map_err(|err| {
-                AuthError::TokenVerification(format!("invalid Microsoft signing keys: {err}"))
-            })?;
+        let jwks = verification_keys(serde_json::json!({"keys": matching}))?;
         let metadata = cached.metadata.clone().set_issuer(issuer).set_jwks(jwks);
         Ok(
             CoreClient::from_provider_metadata(metadata, self.client_id.clone(), None)

@@ -138,3 +138,12 @@ async fn shared_internal_and_file_errors_preserve_private_causes() {
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
     assert!(!body.to_string().contains("private path"));
 }
+
+#[tokio::test]
+async fn disk_and_quota_exhaustion_return_the_upload_storage_error() {
+    for kind in [io::ErrorKind::StorageFull, io::ErrorKind::QuotaExceeded] {
+        let (status, body) = response(AppError::from_storage(kind.into())).await;
+        assert_eq!(status, StatusCode::INSUFFICIENT_STORAGE);
+        assert_eq!(body["code"], "insufficient_storage");
+    }
+}

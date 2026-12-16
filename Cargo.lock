@@ -2541,6 +2541,7 @@ dependencies = [
  "jsonwebtoken",
  "kamadak-exif",
  "libheif-rs",
+ "log",
  "openidconnect",
  "opentelemetry",
  "opentelemetry-otlp",

@@ -308,3 +308,28 @@ func reportsExposeThePersistedOperationIdentityForReceiptStatus() async throws {
   let saved = try await store.read(accountId: state.account.id)
   #expect(saved.operations.first?.id == id)
 }
+
+@Test
+func duplicateImportPreservesTheOriginalAndRemovesTheStagingFile() async throws {
+  let directory = try temporaryDirectory()
+  defer { try? FileManager.default.removeItem(at: directory) }
+  let vault = try FileVault(root: directory.appendingPathComponent("private"))
+  let account = UUID()
+  let photo = UUID()
+  let source = directory.appendingPathComponent("photo.jpg")
+  let bytes = Data([0xff, 0xd8, 0xff, 1])
+  try bytes.write(to: source)
+  let saved = try await vault.importFile(source, accountId: account, photoId: photo, maxBytes: 100)
+  try Data([0xff, 0xd8, 0xff, 2]).write(to: source)
+  await #expect(throws: CocoaError.self) {
+    try await vault.importFile(source, accountId: account, photoId: photo, maxBytes: 100)
+  }
+  #expect(try await vault.read(saved.relativePath, accountId: account) == bytes)
+  let staging = try await vault.url(saved.relativePath, accountId: account).appendingPathExtension(
+    "part"
+  )
+  #expect(!FileManager.default.fileExists(atPath: staging.path))
+  await #expect(throws: WorkspaceError.missingVoyage) {
+    try await vault.exportPreview(unlockedWorkspace(), voyageId: UUID())
+  }
+}

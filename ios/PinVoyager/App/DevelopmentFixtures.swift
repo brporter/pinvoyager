@@ -6,8 +6,10 @@
   import UIKit
 
   struct DevelopmentTransport: HTTPTransport {
+    var environment = ProcessInfo.processInfo.environment
+
     func send(_ request: URLRequest) async throws -> HTTPResponse {
-      if let encoded = ProcessInfo.processInfo.environment["PINVOYAGER_TEST_RESPONSES"],
+      if let encoded = environment["PINVOYAGER_TEST_RESPONSES"],
         let data = encoded.data(using: .utf8),
         let replies = try JSONSerialization.jsonObject(with: data) as? [String: [String: String]],
         let path = request.url?.path.lowercased(),
@@ -19,11 +21,10 @@
         let status = reply["status"].flatMap(Int.init)
       {
         let headers = Dictionary(
-          reply.compactMap { name, value -> (String, String)? in
+          uniqueKeysWithValues: reply.compactMap { name, value -> (String, String)? in
             guard name.hasPrefix("header.") else { return nil }
             return (String(name.dropFirst(7)), value)
-          },
-          uniquingKeysWith: { _, last in last }
+          }
         )
         return HTTPResponse(status: status, headers: headers, body: body)
       }
@@ -52,26 +53,29 @@
       }
     }
 
-    static func seed(_ model: AppModel) async throws {
-      let args = ProcessInfo.processInfo.arguments
+    static func seed(
+      _ model: AppModel,
+      args: [String] = ProcessInfo.processInfo.arguments,
+      environment: [String: String] = ProcessInfo.processInfo.environment
+    ) async throws {
       await model.restore(accountId: nil)
       if args.contains("--offline-fixture") { model.changeNetwork(.offline) }
-      if let encoded = ProcessInfo.processInfo.environment["PINVOYAGER_TEST_CAMERA"],
+      if let encoded = environment["PINVOYAGER_TEST_CAMERA"],
         let bytes = Data(base64Encoded: encoded)
       {
         model.makeCamera = {
           CameraController(
             engine: FixedPhotoCapture(bytes: bytes),
             location: FixedCameraLocation(),
-            permission: { true }
+            permission: { _ in true }
           )
         }
       }
       model.capabilityChecked = true
-      if ProcessInfo.processInfo.environment["PINVOYAGER_TEST_RESPONSES"] != nil {
+      if environment["PINVOYAGER_TEST_RESPONSES"] != nil {
         await model.loadDiscover(refresh: true)
       }
-      if let encoded = ProcessInfo.processInfo.environment["PINVOYAGER_TEST_WORKSPACE"],
+      if let encoded = environment["PINVOYAGER_TEST_WORKSPACE"],
         let data = encoded.data(using: .utf8)
       {
         let state = try JSONDecoder().decode(Workspace.self, from: data)
@@ -80,12 +84,12 @@
           SessionCredential(accountId: state.account.id, token: "synthetic-ui-test-session")
         )
         await model.restore(accountId: state.account.id)
-        if let encoded = ProcessInfo.processInfo.environment["PINVOYAGER_TEST_IDENTITIES"],
+        if let encoded = environment["PINVOYAGER_TEST_IDENTITIES"],
           let data = encoded.data(using: .utf8)
         {
           model.identities = try APIJSON.decoder().decode([LinkedIdentity].self, from: data)
         }
-        if let encoded = ProcessInfo.processInfo.environment["PINVOYAGER_TEST_DELETIONS"],
+        if let encoded = environment["PINVOYAGER_TEST_DELETIONS"],
           let data = encoded.data(using: .utf8)
         {
           for record in try JSONDecoder().decode([PendingAccountDeletion].self, from: data) {
@@ -112,7 +116,7 @@
           UIColor.systemTeal.setFill()
           context.fill(CGRect(x: 0, y: 0, width: dimension, height: dimension))
         }
-      let source = URL.temporaryDirectory.appendingPathComponent("Fixture.jpg")
+      let source = URL.temporaryDirectory.appendingPathComponent("Fixture-\(UUID()).jpg")
       try data.write(to: source)
       defer { try? FileManager.default.removeItem(at: source) }
       let photo = try await PhotoPreparer(vault: vault).prepare(

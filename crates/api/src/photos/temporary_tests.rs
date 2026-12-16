@@ -67,3 +67,49 @@ fn sweeps_skip_symlinks_and_files_with_other_names_or_extensions() {
     );
     assert_eq!(std::fs::read(target).expect("target remains"), b"keep");
 }
+
+#[test]
+fn dropping_a_lease_never_recursively_deletes_an_obstructing_directory() {
+    let scratch = ScratchDir::new("temporary-drop-obstruction");
+    let path = scratch.path().join("blocked.part");
+    std::fs::create_dir(&path).expect("obstruction");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("runtime");
+    drop(Lease {
+        path: path.clone(),
+        file: None,
+        runtime: runtime.handle().clone(),
+        reservation: None,
+    });
+    drop(runtime);
+    assert!(path.is_dir());
+}
+
+#[test]
+fn unsupported_locking_is_a_maintenance_error_and_not_an_active_lease() {
+    let failure = std::fs::TryLockError::Error(io::ErrorKind::Unsupported.into());
+    assert_eq!(
+        available_for_cleanup(Err(failure))
+            .expect_err("report locking failure")
+            .kind(),
+        io::ErrorKind::Unsupported
+    );
+    assert!(!available_for_cleanup(Err(std::fs::TryLockError::WouldBlock)).expect("active lease"));
+}
+
+#[test]
+fn a_completed_upload_disappearing_after_enumeration_is_harmless() {
+    let scratch = ScratchDir::new("completed-before-sweep");
+    let pending = scratch
+        .path()
+        .join(format!("{}.part", uuid::Uuid::now_v7()));
+    let committed = scratch.path().join("committed");
+    std::fs::write(&pending, b"photo").expect("temporary");
+    std::fs::rename(&pending, &committed).expect("concurrent commit");
+    remove_if_abandoned(&pending, SystemTime::now()).expect("already committed");
+    assert_eq!(
+        std::fs::read(committed).expect("content retained"),
+        b"photo"
+    );
+}

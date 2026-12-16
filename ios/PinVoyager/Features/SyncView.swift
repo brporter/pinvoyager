@@ -19,26 +19,20 @@ struct SyncView: View {
           }
         }
         Section {
-          Button(model.syncing ? "Syncing" : "Sync now", systemImage: "arrow.triangle.2.circlepath")
-          { Task { await model.sync() } }.disabled(
+          Button(
+            model.syncing ? "Syncing" : "Sync now",
+            systemImage: "arrow.triangle.2.circlepath",
+            action: SettingsAction.run(model.sync)
+          ).disabled(
             model.syncing || model.offline || !model.nativeSupported
           )
           if let voyageId, let voyage = workspace.voyages.first(where: { $0.id == voyageId }) {
             NavigationLink("Open voyage", value: SceneDestination.localVoyage(voyageId))
             Button(
               voyage.uploadsPaused == true
-                ? "Resume uploads for voyage" : "Pause uploads for voyage"
-            ) {
-              Task {
-                await model.perform {
-                  try await model.repository.setUploadsPaused(
-                    accountId: workspace.account.id,
-                    voyageId: voyageId,
-                    paused: voyage.uploadsPaused != true
-                  )
-                }
-              }
-            }
+                ? "Resume uploads for voyage" : "Pause uploads for voyage",
+              action: model.uploadToggle(for: voyage, in: workspace)
+            )
             if voyage.uploadsPaused == true {
               Text(
                 "Uploads paused for this voyage. Receipt checks and other changes can still synchronize."
@@ -46,15 +40,10 @@ struct SyncView: View {
             }
           }
           if voyageId == nil {
-            Button(workspace.policy.areUploadsPaused ? "Resume uploads" : "Pause uploads") {
-              Task {
-                await model.setPreference(
-                  .uploadsPaused,
-                  value: !workspace.policy.areUploadsPaused,
-                  accountId: workspace.account.id
-                )
-              }
-            }
+            Button(
+              workspace.policy.areUploadsPaused ? "Resume uploads" : "Pause uploads",
+              action: model.uploadToggle(in: workspace)
+            )
             if workspace.policy.areUploadsPaused {
               Text(
                 "Photo uploads are paused. Receipt checks, metadata, and privacy changes can still synchronize."
@@ -96,13 +85,10 @@ struct SyncView: View {
             if intent.status == .queued || intent.isArmed {
               Button("Cancel publication", role: .destructive) {
                 Task {
-                  await model.perform {
-                    try await model.repository.cancelPublication(
-                      accountId: workspace.account.id,
-                      intentId: intent.id
-                    )
-                  }
-                  await model.sync()
+                  await model.cancelSyncPublication(
+                    accountId: workspace.account.id,
+                    intentId: intent.id
+                  )
                 }
               }
             }
@@ -145,7 +131,7 @@ struct SyncView: View {
   @ViewBuilder
   private func operationRow(_ operation: OutboxOperation, accountId: UUID) -> some View {
     VStack(alignment: .leading, spacing: 8) {
-      Text(operationTitle(operation.kind)).font(.headline)
+      Text(operation.kind.activityTitle).font(.headline)
       Text(operation.state.rawValue.capitalized)
       if let error = operation.lastError {
         Text(error).font(.footnote).foregroundStyle(.secondary)
@@ -155,15 +141,7 @@ struct SyncView: View {
       }
       if operation.state == .attention {
         Button("Retry") {
-          Task {
-            await model.perform {
-              try await model.repository.retry(
-                accountId: accountId,
-                operationId: operation.id
-              )
-            }
-            await model.sync()
-          }
+          Task { await model.retrySyncOperation(accountId: accountId, operationId: operation.id) }
         }.accessibilityIdentifier("sync.retry.\(operation.id)")
       }
       if operation.state == .conflict {
@@ -178,9 +156,11 @@ struct SyncView: View {
       }
     }.padding(.vertical, 8)
   }
+}
 
-  private func operationTitle(_ kind: OperationKind) -> String {
-    switch kind {
+extension OperationKind {
+  var activityTitle: String {
+    switch self {
     case .create: "Create draft"
     case .edit: "Save voyage details"
     case .upload: "Upload photograph"
@@ -200,19 +180,17 @@ struct SyncSettingsView: View {
   @Environment(AppModel.self)
   private var model
 
-  #if DEBUG
-    @State
-    private var initialNotificationAuthorization: UNAuthorizationStatus?
-  #endif
-
   var body: some View {
     Form {
       Section("Network") {
-        Toggle("Upload photos on Wi-Fi only", isOn: preference(.wifiOnly))
-        Toggle("Use Low Data Mode connections", isOn: preference(.allowsConstrained))
-        Toggle("Allow scheduled background preparation", isOn: preference(.backgroundPreparation))
-        Toggle("Pause photo uploads", isOn: preference(.uploadsPaused))
-        Toggle("Pause synchronization", isOn: preference(.paused))
+        Toggle("Upload photos on Wi-Fi only", isOn: model.syncPreference(.wifiOnly))
+        Toggle("Use Low Data Mode connections", isOn: model.syncPreference(.allowsConstrained))
+        Toggle(
+          "Allow scheduled background preparation",
+          isOn: model.syncPreference(.backgroundPreparation)
+        )
+        Toggle("Pause photo uploads", isOn: model.syncPreference(.uploadsPaused))
+        Toggle("Pause synchronization", isOn: model.syncPreference(.paused))
         Text("iOS controls background availability and timing.").font(.footnote)
       }
       if let workspace = model.workspace {
@@ -226,12 +204,7 @@ struct SyncSettingsView: View {
           Section("Pending imports") {
             ForEach(batches, id: \.key) { batch, photos in
               Toggle(
-                isOn: Binding(
-                  get: { photos.allSatisfy { $0.cellularException == true } },
-                  set: { allowed in
-                    Task { await model.setCellularException(batchId: batch, allowed: allowed) }
-                  }
-                )
+                isOn: model.batchCellularPermission(batch: batch, photos: photos)
               ) {
                 Text("Use cellular for this batch")
                 Text(
@@ -247,56 +220,98 @@ struct SyncSettingsView: View {
           }
         }
       }
-      Section("Notifications") {
-        #if DEBUG
-          if AppBootstrap.isUITesting,
-            ProcessInfo.processInfo.arguments.contains("--notification-permission-diagnostics")
-          {
-            Group {
-              if let status = initialNotificationAuthorization {
-                Text(
-                  "Notification authorization: \(status == .notDetermined ? "notDetermined" : String(status.rawValue))"
-                )
-                .accessibilityIdentifier("notifications.initial-authorization")
-              } else {
-                ProgressView("Checking notification authorization")
-              }
-            }.task {
-              initialNotificationAuthorization = await UNUserNotificationCenter.current()
-                .notificationSettings().authorizationStatus
-            }
-          }
-        #endif
-        Toggle(
-          "Notify when publication completes",
-          isOn: Binding(
-            get: { model.workspace?.policy.notifyOnPublication == true },
-            set: { enabled in
-              Task {
-                await model.setPublicationNotifications(enabled)
-              }
-            }
-          )
-        ).disabled(model.workspace == nil)
-        Text(
-          "A local notification appears after the app learns that publication completed. iOS may delay that check until you reopen the app."
-        ).font(.footnote)
-        Link(
-          "Open notification settings",
-          destination: URL(string: UIApplication.openNotificationSettingsURLString)!
-        )
-      }
+      PublicationNotificationSettings()
       StorageSettingsSections()
       NavigationLink("Help", value: SceneDestination.help)
     }.navigationTitle("Sync and storage")
   }
+}
 
-  private func preference(_ preference: SyncPreference) -> Binding<Bool> {
+struct PublicationNotificationSettings: View {
+  @Environment(AppModel.self)
+  private var model
+
+  #if DEBUG
+    let showDiagnostics: Bool
+
+    init(
+      isUITesting: Bool = AppBootstrap.isUITesting,
+      arguments: [String] = ProcessInfo.processInfo.arguments
+    ) {
+      showDiagnostics = isUITesting && arguments.contains("--notification-permission-diagnostics")
+    }
+  #endif
+
+  var body: some View {
+    Section("Notifications") {
+      #if DEBUG
+        if showDiagnostics {
+          NotificationPermissionDiagnostics()
+        }
+      #endif
+      Toggle(
+        "Notify when publication completes",
+        isOn: model.publicationNotifications
+      ).disabled(model.workspace == nil)
+      Text(
+        "A local notification appears after the app learns that publication completed. iOS may delay that check until you reopen the app."
+      ).font(.footnote)
+      Link(
+        "Open notification settings",
+        destination: URL(string: UIApplication.openNotificationSettingsURLString)!
+      )
+    }
+  }
+}
+
+#if DEBUG
+  struct NotificationPermissionDiagnostics: View {
+    @State
+    var status: UNAuthorizationStatus?
+
+    static func label(_ status: UNAuthorizationStatus) -> String {
+      "Notification authorization: \(status == .notDetermined ? "notDetermined" : String(status.rawValue))"
+    }
+
+    var body: some View {
+      Group {
+        if let status {
+          Text(Self.label(status)).accessibilityIdentifier("notifications.initial-authorization")
+        } else {
+          ProgressView("Checking notification authorization")
+        }
+      }.task {
+        status = await UNUserNotificationCenter.current().notificationSettings().authorizationStatus
+      }
+    }
+  }
+#endif
+
+extension AppModel {
+  func syncPreference(_ preference: SyncPreference) -> Binding<Bool> {
     Binding(
-      get: { (model.workspace?.policy ?? model.guestPolicy)[keyPath: preference.keyPath] },
+      get: { (self.workspace?.policy ?? self.guestPolicy)[keyPath: preference.keyPath] },
       set: { value in
-        let account = model.activeAccountId
-        Task { await model.setPreference(preference, value: value, accountId: account) }
+        let account = self.activeAccountId
+        Task { await self.setPreference(preference, value: value, accountId: account) }
+      }
+    )
+  }
+
+  func batchCellularPermission(batch: UUID, photos: [LocalPhoto]) -> Binding<Bool> {
+    Binding(
+      get: { photos.allSatisfy { $0.cellularException == true } },
+      set: { allowed in
+        Task { await self.setCellularException(batchId: batch, allowed: allowed) }
+      }
+    )
+  }
+
+  var publicationNotifications: Binding<Bool> {
+    Binding(
+      get: { self.workspace?.policy.notifyOnPublication == true },
+      set: { enabled in
+        Task { await self.setPublicationNotifications(enabled) }
       }
     )
   }
@@ -333,7 +348,7 @@ struct HelpView: View {
   private var diagnostics: String {
     let references = model.workspace?.operations.compactMap(\.requestId) ?? []
     return
-      "PinVoyager \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1")\nRequest references: \(references.joined(separator: ", "))"
+      "PinVoyager \(AppVersion().shortVersion)\nRequest references: \(references.joined(separator: ", "))"
   }
 }
 
@@ -357,20 +372,21 @@ struct ReportView: View {
   private var details = ""
 
   @State
-  private var queued = false
+  private var report: ReportSubmission
 
-  @State
-  private var operationId: UUID?
-
-  private var received: Bool {
-    model.workspace?.operations.first { $0.id == operationId }?.state == .applied
+  init(target: String, subject: String? = nil, report: ReportSubmission = ReportSubmission()) {
+    self.target = target
+    self.subject = subject
+    _report = State(initialValue: report)
   }
+
+  private var received: Bool { report.received(in: model.workspace) }
 
   var body: some View {
     NavigationStack {
       Form {
         if let subject { Section { Text(subject).font(.headline) } }
-        if queued {
+        if report.queued {
           Label(
             received ? "Report received" : "Waiting to send",
             systemImage: received ? "checkmark.circle" : "clock"
@@ -392,19 +408,15 @@ struct ReportView: View {
           if let id = model.activeAccountId {
             Button("Submit report") {
               Task {
-                do {
-                  operationId = try await model.repository.report(
-                    accountId: id,
-                    target: target,
-                    reason: reason,
-                    details: details
-                  )
-                  queued = true
-                  await model.reloadWorkspace()
-                  await model.sync()
-                } catch { model.error = error.localizedDescription }
+                await report.submit(
+                  model: model,
+                  accountId: id,
+                  target: target,
+                  reason: reason,
+                  details: details
+                )
               }
-            }.disabled(details.unicodeScalars.count > 2_000)
+            }.disabled(report.submitting || details.unicodeScalars.count > 2_000)
           } else {
             Button("Sign in to submit") {
               router.signInAfterDismiss = true
@@ -413,8 +425,75 @@ struct ReportView: View {
           }
         }
       }.navigationTitle("Report content").toolbar {
-        Button(queued ? "Done" : "Cancel") { dismiss() }
+        Button(report.queued ? "Done" : "Cancel", action: dismiss.callAsFunction)
       }
     }
+  }
+}
+
+extension AppModel {
+  func uploadToggle(for voyage: LocalVoyage? = nil, in workspace: Workspace) -> () -> Void {
+    if let voyage {
+      let accountId = workspace.account.id
+      return SettingsAction.run { await self.toggleVoyageUploads(voyage, accountId: accountId) }
+    }
+    let paused = workspace.policy.areUploadsPaused
+    return { self.syncPreference(.uploadsPaused).wrappedValue = !paused }
+  }
+
+  func toggleVoyageUploads(_ voyage: LocalVoyage, accountId: UUID) async {
+    await perform {
+      try await repository.setUploadsPaused(
+        accountId: accountId,
+        voyageId: voyage.id,
+        paused: voyage.uploadsPaused != true
+      )
+    }
+  }
+
+  func cancelSyncPublication(accountId: UUID, intentId: UUID) async {
+    await perform {
+      try await repository.cancelPublication(accountId: accountId, intentId: intentId)
+    }
+    await sync()
+  }
+
+  func retrySyncOperation(accountId: UUID, operationId: UUID) async {
+    await perform { try await repository.retry(accountId: accountId, operationId: operationId) }
+    await sync()
+  }
+}
+
+@MainActor
+@Observable
+final class ReportSubmission {
+  private var operationId: UUID?
+  private(set) var submitting = false
+  var queued: Bool { operationId != nil }
+
+  func received(in workspace: Workspace?) -> Bool {
+    workspace?.operations.first { $0.id == operationId }?.state == .applied
+  }
+
+  func submit(
+    model: AppModel,
+    accountId: UUID,
+    target: String,
+    reason: String,
+    details: String
+  ) async {
+    guard !submitting, !queued else { return }
+    submitting = true
+    defer { submitting = false }
+    do {
+      operationId = try await model.repository.report(
+        accountId: accountId,
+        target: target,
+        reason: reason,
+        details: details
+      )
+      await model.reloadWorkspace()
+      await model.sync()
+    } catch { model.error = error.localizedDescription }
   }
 }

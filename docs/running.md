@@ -153,12 +153,12 @@ cargo fmt --check
 
 # Backend coverage (requires cargo-llvm-cov and PostgreSQL)
 # Use the same serial execution setting as the coverage check in CI.
-cargo coverage -- --test-threads=1
+python3 dev/rust_coverage.py
 ```
 
-Install the coverage subcommand once with `cargo install cargo-llvm-cov --locked`.
-`cargo coverage` instruments all workspace tests and fails unless line,
-function, and region coverage each reach 95%. Start PostgreSQL and set
+Install the coverage subcommand once with `cargo install cargo-llvm-cov --version 0.9.1 --locked`.
+`python3 dev/rust_coverage.py` instruments all workspace tests and requires 100% source line coverage
+and at least 95% function and region coverage. Start PostgreSQL and set
 `DATABASE_URL` as described under [First run](#first-run) first. See the
 [test reference](testing.md) for coverage scope and test-environment limitations.
 
@@ -196,7 +196,7 @@ and has no database to check against.
 
 ## Container
 
-For the shared production VM, see [production deployment](deployment.md).
+For container runtime requirements, see [production deployment](deployment.md).
 
 The Dockerfile uses Debian trixie and the libheif 1.17 API feature set supported
 by its packaged native library. The runtime installs the HEVC decoder plugin.

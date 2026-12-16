@@ -274,26 +274,28 @@ async fn microsoft_core(mock: &support::MockOidcProvider, key_issuer: Option<&st
     let mut core = core_for_test(mock, vec![]).await;
     core.kind = ProviderKind::Microsoft;
     mock.use_microsoft_common_metadata();
-    let (metadata, mut keys) = discover_microsoft_metadata(
-        &issuer_url(mock.issuer()).expect("valid mock issuer"),
+    let mut discovered = CachedMetadata::discover(
+        issuer_url(mock.issuer()).expect("valid mock issuer"),
         &core.http,
+        true,
     )
     .await
-    .expect("valid Microsoft discovery or token exchange");
+    .expect("Microsoft discovery");
+    let keys = discovered
+        .microsoft_jwks
+        .as_mut()
+        .expect("retain scoped signing keys");
     for key in keys["keys"].as_array_mut().expect("JWKS keys are an array") {
         key.as_object_mut()
             .expect("JWK is an object")
             .remove("issuer");
     }
-    let mut cached = core.metadata.write().expect("metadata lock is healthy");
-    cached.metadata = metadata;
     if let Some(issuer) = key_issuer {
         for key in keys["keys"].as_array_mut().expect("JWKS keys are an array") {
             key["issuer"] = serde_json::json!(issuer);
         }
     }
-    cached.microsoft_jwks = Some(keys);
-    drop(cached);
+    *core.metadata.write().expect("metadata lock is healthy") = discovered;
     core
 }
 
@@ -585,4 +587,14 @@ async fn apple_deletion_requires_confirmation_from_the_revocation_endpoint() {
         matches!(result,Err(AuthError::Provider(message)) if message=="Apple revocation could not be reached")
     );
     assert!(mock.revocations().is_empty());
+}
+
+#[test]
+fn malformed_signing_key_sets_are_verification_failures() {
+    for document in [serde_json::json!({}), serde_json::json!({"keys":"invalid"})] {
+        assert!(matches!(
+            verification_keys(document),
+            Err(AuthError::TokenVerification(message)) if message.contains("Microsoft signing keys")
+        ));
+    }
 }

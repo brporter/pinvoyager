@@ -188,7 +188,7 @@ public actor PhotoImportService {
     let input = try await vault.url(source.relativePath, accountId: accountId)
     let file = try await preparer.smallerCopy(input, maxDimension: maxDimension)
     defer { try? FileManager.default.removeItem(at: file) }
-    let count = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+    let count = FileVault.byteCount(try file.resourceValues(forKeys: [.fileSizeKey]))
     guard count < source.byteCount else {
       throw ValidationError(
         field: "photo",

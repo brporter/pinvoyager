@@ -67,15 +67,7 @@ struct LocalPhotoImage: View {
   var body: some View {
     Group {
       if let image, model.workspace != nil, loadedAccount == model.activeAccountId {
-        if fullSize {
-          ZoomablePhoto(image: image, resetZoom: !selected, onZoomChanged: onZoomChanged) {
-            if photo.source == nil, photo.offlineCopy?.variants["full"] == nil {
-              Task { await model.downloadFullCopy(photo.id) }
-            }
-          }
-        } else {
-          Image(uiImage: image).resizable().scaledToFit()
-        }
+        content(image, model: model)
       } else {
         PhotoPlaceholder(label: photo.filename)
       }
@@ -85,12 +77,11 @@ struct LocalPhotoImage: View {
         let path = imagePath
       else { return }
       do {
-        let bytes = try await vault.read(path, accountId: accountId)
-        guard model.activeAccountId == accountId, model.workspace != nil, !Task.isCancelled else {
-          return
-        }
+        guard
+          let loaded = try await Self.load(path, accountId: accountId, vault: vault, model: model)
+        else { return }
         loadedAccount = accountId
-        image = UIImage(data: bytes)
+        image = loaded
       } catch {
         model.error = "This local photo could not be opened. Its saved record has been kept."
       }
@@ -99,6 +90,32 @@ struct LocalPhotoImage: View {
 }
 
 extension LocalPhotoImage {
+  static func load(
+    _ path: String,
+    accountId: UUID,
+    vault: FileVault,
+    model: AppModel
+  ) async throws -> UIImage? {
+    let bytes = try await vault.read(path, accountId: accountId)
+    guard model.activeAccountId == accountId, model.workspace != nil, !Task.isCancelled else {
+      return nil
+    }
+    return UIImage(data: bytes)
+  }
+
+  @ViewBuilder
+  func content(_ image: UIImage, model: AppModel) -> some View {
+    if fullSize {
+      ZoomablePhoto(image: image, resetZoom: !selected, onZoomChanged: onZoomChanged) {
+        if photo.source == nil, photo.offlineCopy?.variants["full"] == nil {
+          Task { await model.downloadFullCopy(photo.id) }
+        }
+      }
+    } else {
+      Image(uiImage: image).resizable().scaledToFit()
+    }
+  }
+
   private var imagePath: String? {
     fullSize
       ? photo.source?.relativePath ?? photo.offlineCopy?.variants["full"]
@@ -173,7 +190,7 @@ struct ZoomablePhoto: UIViewRepresentable {
   }
 }
 
-private final class PhotoScrollView: UIScrollView {
+final class PhotoScrollView: UIScrollView {
   let photo = UIImageView()
 
   override init(frame: CGRect) {

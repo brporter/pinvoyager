@@ -51,3 +51,37 @@ it("shows the private report and requires a review note before holding content",
   );
   expect(await screen.findByText("Review saved.")).toBeVisible();
 });
+
+it("retries a failed queue, closes a review and clears it on each page change", async () => {
+  const fetch = vi
+    .fn()
+    .mockRejectedValueOnce(new Error("offline"))
+    .mockImplementation((url: string) =>
+      Promise.resolve(
+        Response.json(
+          url.includes("before=")
+            ? { reports: [{ ...report, reason: "Spam", id: "r2" }], next_before: null }
+            : { reports: [report], next_before: "r1" },
+        ),
+      ),
+    );
+  vi.stubGlobal("fetch", fetch);
+  renderScreen(<Moderation />, { auth: authState({ ...ADA, is_site_admin: true }) });
+  const user = userEvent.setup();
+  const click = async (name: string) => user.click(await screen.findByRole("button", { name }));
+  const review = () => screen.queryByRole("region", { name: "Report review" });
+
+  await click("Retry reports");
+  await click("Review Harassment");
+  await click("Close review");
+  expect(review()).toBeNull();
+  await click("Review Harassment");
+  await click("Next page");
+  expect(review()).toBeNull();
+  await click("Review Spam");
+  expect(screen.getByRole("button", { name: "Next page" })).toBeDisabled();
+  await click("Previous page");
+  expect(review()).toBeNull();
+  expect(await screen.findByRole("button", { name: "Review Harassment" })).toBeVisible();
+  expect(screen.getByRole("button", { name: "Previous page" })).toBeDisabled();
+});

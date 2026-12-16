@@ -159,6 +159,8 @@ extension BootstrapTests {
       )
     )
     XCTAssertNotNil(model.makeCoordinator?(state.account.id, capabilities))
+    await model.cancelIneligibleTransfers?(state.account.id)
+    await model.cancelPersistedTransfers?(state.account.id)
     let operation = OutboxOperation(
       accountId: state.account.id,
       generation: state.account.generation,

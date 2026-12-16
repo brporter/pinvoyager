@@ -143,6 +143,11 @@ async fn a_closed_receiver_releases_a_claim_from_a_waiting_sender() {
 
 #[test]
 fn derive_writes_all_variants_from_one_original() {
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_test_writer()
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
     let scratch = ScratchDir::new("worker-derive");
     let root = scratch.path();
     let hash = ContentHash::try_from("ab".repeat(32)).expect("valid fixture hash");
@@ -569,4 +574,56 @@ async fn cleanup_progresses_while_recovery_waits_for_queue_capacity(pool: PgPool
         cleaned.is_ok(),
         "cleanup must run while recovery is blocked by a full queue"
     );
+}
+
+#[sqlx::test]
+async fn failed_orphan_discovery_does_not_close_the_worker_pool(pool: PgPool) {
+    struct RetryLog(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+    impl std::io::Write for RetryLog {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let line = String::from_utf8_lossy(bytes);
+            if line.contains("orphan discovery will retry") {
+                self.0.notify_one();
+            } else if line.contains("orphan discovery pass") && line.contains("completed=true") {
+                self.1.notify_one();
+            }
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let observed = Arc::new(tokio::sync::Notify::new());
+    let completed = Arc::new(tokio::sync::Notify::new());
+    let writer = observed.clone();
+    let successful = completed.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || RetryLog(writer.clone(), successful.clone()))
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let scratch = ScratchDir::new("worker-unreadable-content");
+    fs::write(scratch.path().join("originals"), b"obstructed").expect("obstruction");
+    let mut config = worker_config(scratch.path());
+    config.photos.orphan_scan_interval_secs = MAINTENANCE_INTERVAL.as_secs();
+    tokio::time::pause();
+    let queue = spawn(pool, Arc::new(config));
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_secs(16)).await;
+    tokio::time::resume();
+    tokio::time::timeout(Duration::from_secs(5), observed.notified())
+        .await
+        .expect("failed scan logged");
+    fs::remove_file(scratch.path().join("originals")).expect("clear obstruction");
+    tokio::time::pause();
+    tokio::time::advance(MAINTENANCE_INTERVAL).await;
+    tokio::time::resume();
+    tokio::time::timeout(Duration::from_secs(5), completed.notified())
+        .await
+        .expect("next scheduled scan succeeded");
+    queue
+        .enqueue(VariantJob::new(Uuid::now_v7()))
+        .await
+        .expect("accepts work");
+    queue.shutdown(Duration::from_secs(5)).await;
 }

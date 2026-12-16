@@ -23,8 +23,35 @@ protocol PublicationNotificationCenter: Sendable {
   func remove(_ id: String) async
 }
 
-private actor SystemNotificationCenter: PublicationNotificationCenter {
-  private let center = UNUserNotificationCenter.current()
+protocol NotificationSettingsReading: Sendable {
+  var authorizationStatus: UNAuthorizationStatus { get }
+}
+
+protocol DeliveredNotificationReading: Sendable {
+  var request: UNNotificationRequest { get }
+}
+
+extension UNNotificationSettings: NotificationSettingsReading {}
+extension UNNotification: DeliveredNotificationReading {}
+
+protocol NotificationService: Sendable {
+  associatedtype Settings: NotificationSettingsReading
+  associatedtype Delivered: DeliveredNotificationReading
+  func notificationSettings() async -> Settings
+  func requestAuthorization(options: UNAuthorizationOptions) async throws -> Bool
+  func pendingNotificationRequests() async -> [UNNotificationRequest]
+  func deliveredNotifications() async -> [Delivered]
+  func add(_ request: UNNotificationRequest) async throws
+  func removePendingNotificationRequests(withIdentifiers identifiers: [String])
+  func removeDeliveredNotifications(withIdentifiers identifiers: [String])
+}
+
+extension UNUserNotificationCenter: NotificationService {}
+
+actor SystemNotificationCenter<Service: NotificationService>: PublicationNotificationCenter {
+  private let center: Service
+
+  init(_ center: Service) { self.center = center }
 
   func requestPermission() async throws -> Bool {
     let logger = Logger(subsystem: "com.pinvoyager.app", category: "NotificationPermission")
@@ -76,7 +103,11 @@ private actor SystemNotificationCenter: PublicationNotificationCenter {
 actor SystemPublicationNotifications: PublicationNotifications {
   private let center: any PublicationNotificationCenter
 
-  init(center: any PublicationNotificationCenter = SystemNotificationCenter()) {
+  init(
+    center: any PublicationNotificationCenter = SystemNotificationCenter(
+      UNUserNotificationCenter.current()
+    )
+  ) {
     self.center = center
   }
 

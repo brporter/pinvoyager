@@ -260,7 +260,7 @@ coverage, and the frontend build.
 
 The API container mounts upload storage at `/data`. Local Compose also runs
 PostgreSQL and development tracing. Production uses separate non-root API and
-frontend images, private PostgreSQL, shared Caddy TLS, and digest promotions through shared
+frontend images, private PostgreSQL, TLS termination, and immutable image digests
 from GHCR. See [production deployment](deployment.md). Scheduled backups and
 release tile hosting remain external configuration requirements. [Documentation inventory](documentation-inventory.md)
 lists every maintained document and its purpose.

@@ -28,6 +28,8 @@ final class SystemAppleAuthorization: NSObject, AppleAuthorizing,
   ASAuthorizationControllerDelegate, ASAuthorizationControllerPresentationContextProviding
 {
   typealias Factory = (ASAuthorizationAppleIDRequest) -> any AppleAuthorizationControlling
+  static let systemFactory: Factory = { ASAuthorizationController(authorizationRequests: [$0]) }
+
   private let anchor: () -> ASPresentationAnchor
   private let factory: Factory
   private var controller: (any AppleAuthorizationControlling)?
@@ -35,7 +37,7 @@ final class SystemAppleAuthorization: NSObject, AppleAuthorizing,
 
   init(
     anchor: @escaping () -> ASPresentationAnchor,
-    factory: @escaping Factory = { ASAuthorizationController(authorizationRequests: [$0]) }
+    factory: @escaping Factory = SystemAppleAuthorization.systemFactory
   ) {
     self.anchor = anchor
     self.factory = factory

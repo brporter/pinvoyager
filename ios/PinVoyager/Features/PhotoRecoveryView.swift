@@ -13,20 +13,19 @@ struct PhotoRecoveryView: View {
   let photo: LocalPhoto
 
   @State
-  private var selected: PhotosPickerItem?
+  private var recovery = PhotoRecovery()
 
-  @State
-  private var maximum = 2048
+  var body: some View {
+    RecoveryForm(model: model, photo: photo, recovery: recovery, close: dismiss.callAsFunction)
+  }
+}
 
-  @State
-  private var publicConsent = false
-
-  @State
-  private var working = false
-
-  @State
-  private var error: String?
-
+struct RecoveryForm: View {
+  let model: AppModel
+  let photo: LocalPhoto
+  @Bindable
+  var recovery: PhotoRecovery
+  let close: () -> Void
   private var published: Bool {
     model.workspace?.voyages.first { $0.id == photo.voyageId }?.confirmedPublished == true
   }
@@ -40,46 +39,94 @@ struct PhotoRecoveryView: View {
             "A replacement gets a new upload identity. Your current photo stays in the voyage until the replacement is saved. Imported originals remain available in your local export."
           )
           if published {
-            Toggle("The replacement will become public as it uploads", isOn: $publicConsent)
+            Toggle(
+              "The replacement will become public as it uploads",
+              isOn: $recovery.publicConsent
+            )
           }
-          PhotosPicker(selection: $selected, matching: .images, preferredItemEncoding: .current) {
+          PhotosPicker(
+            selection: $recovery.selected,
+            matching: .images,
+            preferredItemEncoding: .current
+          ) {
             Label("Choose a replacement source", systemImage: "photo")
-          }.disabled(working || (published && !publicConsent))
+          }.disabled(disabled)
         }
         if photo.source != nil {
           Section("Smaller supported copy") {
             Text(
               "Create a JPEG with fewer pixels. Location and capture date are retained when recorded. The original bytes are kept."
             )
-            Picker("JPEG longest edge", selection: $maximum) {
+            Picker("JPEG longest edge", selection: $recovery.maximum) {
               ForEach([512, 1024, 2048], id: \.self) { Text("\($0) pixels").tag($0) }
             }
-            Button("Create smaller JPEG copy") { Task { await recover(smaller: true) } }
-              .disabled(working || (published && !publicConsent))
+            Button("Create smaller JPEG copy", action: smaller)
+              .disabled(disabled)
           }
         }
-        if working { ProgressView("Saving replacement") }
-        if let error { ErrorNotice(message: error) }
+        if recovery.working { ProgressView("Saving replacement") }
+        if let error = recovery.error { ErrorNotice(message: error) }
       }.navigationTitle("Recover photograph")
-        .toolbar { Button("Close") { dismiss() }.disabled(working) }
-        .onChange(of: selected) { _, item in
-          if item != nil { Task { await recover(smaller: false) } }
-        }
-    }.interactiveDismissDisabled(working)
+        .toolbar { Button("Close", action: close).disabled(recovery.working) }
+        .onChange(of: recovery.selected, selected)
+    }.interactiveDismissDisabled(recovery.working)
   }
 
-  private func recover(smaller: Bool) async {
-    guard !working, let accountId = model.activeAccountId, let vault = model.vault else { return }
+  var disabled: Bool { recovery.working || (published && !recovery.publicConsent) }
+
+  func smaller() { Task { await recover(.smaller(recovery.maximum)) } }
+  func selected(_: PhotosPickerItem?, _ item: PhotosPickerItem?) {
+    if let item {
+      let source = PickerPhotoSource(item: item, filename: photo.filename)
+      Task { await recover(.replacement(source)) }
+    }
+  }
+
+  func recover(_ source: PhotoRecovery.Source) async {
+    guard !recovery.working else { return }
+    defer { recovery.selected = nil }
+    if await recovery.save(
+      source,
+      photo: photo,
+      model: model,
+      publicConsent: recovery.publicConsent
+    ) {
+      close()
+    }
+  }
+}
+
+@MainActor
+@Observable
+final class PhotoRecovery {
+  enum Source {
+    case smaller(Int)
+    case replacement(any PhotoAcquiring)
+  }
+
+  var selected: PhotosPickerItem?
+  var maximum = 2048
+  var publicConsent = false
+  private(set) var working = false
+  private(set) var error: String?
+
+  func save(
+    _ source: Source,
+    photo: LocalPhoto,
+    model: AppModel,
+    publicConsent: Bool
+  ) async -> Bool {
+    guard !working, let accountId = model.activeAccountId, let vault = model.vault else {
+      return false
+    }
     working = true
     error = nil
-    defer {
-      working = false
-      selected = nil
-    }
+    defer { working = false }
     let importer = PhotoImportService(store: model.store, vault: vault)
     let limit = model.capabilities?.maxUploadBytes ?? 25 * 1_024 * 1_024
     do {
-      if smaller {
+      switch source {
+      case .smaller(let maximum):
         try await importer.makeSmallerCopy(
           accountId: accountId,
           photoId: photo.id,
@@ -87,20 +134,21 @@ struct PhotoRecoveryView: View {
           maxDimension: maximum,
           publicConsent: publicConsent
         )
-      } else if let selected {
+      case .replacement(let replacement):
         try await importer.replace(
-          PickerPhotoSource(item: selected, filename: photo.filename),
+          replacement,
           accountId: accountId,
           photoId: photo.id,
           maxBytes: limit,
           publicConsent: publicConsent
         )
-      } else {
-        return
       }
       await model.reloadWorkspace()
       model.scheduleSync()
-      dismiss()
-    } catch { self.error = error.localizedDescription }
+      return true
+    } catch {
+      self.error = error.localizedDescription
+      return false
+    }
   }
 }

@@ -289,3 +289,33 @@ func attentionBadgesIncludeRetainedSourcesWithoutCountingTheirUploadTwice() {
   workspace.operations[0].state = .applied
   #expect(workspace.attentionCount == 0)
 }
+
+@Test
+func reviewKeepsItsIdentityAsFieldsChange() throws {
+  let voyage = UUID()
+  let fields = VoyageFields(title: "Voyage", description: nil)
+  var review = ConflictReview(
+    voyageId: voyage,
+    generation: 0,
+    mine: fields,
+    website: VoyageFields(title: "Online", description: "Submitted"),
+    revision: "1",
+    published: false,
+    websitePhotos: []
+  )
+  review.choices["description"] = .local
+  #expect(review.id == voyage)
+  #expect(review.resolvedFields.description == nil)
+  #expect(throws: ValidationError.self) { try fields.validated(isNew: true) }
+  #expect(try fields.validated(isNew: false) == fields)
+}
+
+@Test
+func originRequiresAHostAndBuildsQueryItems() throws {
+  let relative = URL(fileURLWithPath: "/voyage")
+  #expect(throws: OriginError.invalid) { try TrustedOrigin(relative) }
+  let local = try TrustedOrigin(#require(URL(string: "http://localhost")), allowsLocalHTTP: true)
+  let address = local.url(path: ["search"], query: [URLQueryItem(name: "q", value: "a b")])
+  #expect(local.contains(address))
+  #expect(address.query == "q=a%20b")
+}

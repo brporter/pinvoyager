@@ -60,7 +60,7 @@ public actor StorageManager {
   private func fileSize(_ path: String, accountId: UUID) async throws -> Int64 {
     let url = try await vault.url(path, accountId: accountId)
     guard FileManager.default.fileExists(atPath: url.path) else { return 0 }
-    return Int64(try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0)
+    return FileVault.byteCount(try url.resourceValues(forKeys: [.fileSizeKey]))
   }
 
   private func verifiedDisplay(_ photo: LocalPhoto, accountId: UUID) async throws -> Bool {

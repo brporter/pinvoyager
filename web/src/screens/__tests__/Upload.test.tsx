@@ -10,7 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ApiRequestError, NetworkError, createVoyage } from "../../api/client";
 import type { Photo } from "../../api/types";
-import { reasonFor, tally } from "../upload/model";
+import { coordinateLabel, reasonFor, tally } from "../upload/model";
 import { Upload } from "../Upload";
 import { ADA, authState, renderScreen, voyage } from "./support";
 import { __maps, __resetMaps } from "../../../__mocks__/maplibre-gl";
@@ -895,4 +895,10 @@ it("does not let an abandoned draft creation replace the selected voyage", async
   await waitFor(() =>
     expect(screenMocks.upload).toHaveBeenCalledWith(expect.objectContaining({ voyageId: "v2" })),
   );
+});
+
+it("shows no coordinates for a partial location while preserving zero coordinates", () => {
+  expect(coordinateLabel(photo({ latitude: null, longitude: 0 }))).toBeNull();
+  expect(coordinateLabel(photo({ latitude: 0, longitude: null }))).toBeNull();
+  expect(coordinateLabel(photo({ latitude: 0, longitude: 0 }))).toBe("0.00°, 0.00°");
 });
