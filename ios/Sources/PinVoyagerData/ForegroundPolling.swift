@@ -21,7 +21,7 @@ public enum ForegroundPolling {
     var previous: Snapshot?
     while true {
       try Task.checkCancellation()
-      guard let snapshot = await refresh() else { return }
+      guard let snapshot = await refresh() else { break }
       if snapshot != previous { attempt = 0 }
       previous = snapshot
       try await sleep(delays[attempt])

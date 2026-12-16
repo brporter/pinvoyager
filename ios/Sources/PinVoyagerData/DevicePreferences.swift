@@ -14,9 +14,11 @@ public actor UserDefaultsDevicePreferences: DevicePreferences {
 
   public init(suiteName: String? = nil) { self.suiteName = suiteName }
 
-  private func defaults() throws -> UserDefaults {
+  nonisolated func defaults(
+    makeSuite: (String) -> UserDefaults? = UserDefaults.init(suiteName:)
+  ) throws -> UserDefaults {
     guard let suiteName else { return .standard }
-    guard let defaults = UserDefaults(suiteName: suiteName) else {
+    guard let defaults = makeSuite(suiteName) else {
       throw CocoaError(.fileReadNoPermission)
     }
     return defaults

@@ -110,6 +110,10 @@ actor KeychainRecords<Record: Codable & Sendable> {
     return try JSONDecoder().decode(Record.self, from: data)
   }
 
+  static func insertionAttributes(query: [String: Any], attributes: [String: Any]) -> CFDictionary {
+    query.merging(attributes, uniquingKeysWith: { _, value in value }) as CFDictionary
+  }
+
   public func save(_ credential: Record, accountId: UUID) throws {
     let data = try JSONEncoder().encode(credential)
     let attributes: [String: Any] = [
@@ -122,8 +126,7 @@ actor KeychainRecords<Record: Codable & Sendable> {
     )
     if status == errSecItemNotFound {
       let status = backend.add(
-        query(accountId).merging(attributes, uniquingKeysWith: { _, value in value })
-          as CFDictionary
+        Self.insertionAttributes(query: query(accountId), attributes: attributes)
       )
       guard status == errSecSuccess else { throw KeychainError(status: status) }
     } else if status != errSecSuccess {

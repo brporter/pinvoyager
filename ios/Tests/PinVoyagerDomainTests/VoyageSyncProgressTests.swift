@@ -53,6 +53,11 @@ func syncMilestonesRequireAcceptedAndProcessedPhotosAndConfirmedPublication() th
   )
   state.photos.append(LocalPhoto(voyageId: voyage.id, filename: "Not accepted"))
   let progress = VoyageSyncProgress(voyage: voyage, workspace: state)
+  #expect(
+    progress.milestones.map(\.id) == [
+      "Saved on device", "Draft on website", "Photos accepted", "Photos processed", "Published",
+    ]
+  )
   #expect(progress.acceptedCount == 1)
   #expect(progress.processedCount == 1)
   #expect(progress.photoCount == 2)

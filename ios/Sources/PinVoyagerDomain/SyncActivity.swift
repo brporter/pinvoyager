@@ -12,6 +12,7 @@ public struct SyncActivity: Sendable {
 
   public struct Row: Identifiable, Sendable {
     public var id: UUID? { voyageId }
+    fileprivate var sortKey: String { voyageId?.uuidString ?? "" }
 
     public let voyageId: UUID?
     public let operations: [OutboxOperation]
@@ -39,6 +40,6 @@ public struct SyncActivity: Sendable {
     return Dictionary(grouping: matching, by: \.voyageId).map {
       Row(voyageId: $0.key, operations: $0.value.sorted { $0.id.uuidString < $1.id.uuidString })
     }
-    .sorted { ($0.voyageId?.uuidString ?? "") < ($1.voyageId?.uuidString ?? "") }
+    .sorted { $0.sortKey < $1.sortKey }
   }
 }

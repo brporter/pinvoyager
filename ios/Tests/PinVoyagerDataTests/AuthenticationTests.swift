@@ -25,6 +25,9 @@ func completedAuthenticationIsSingleUseAndStoresOnlyAppSession() async throws {
   let callback = URL(
     string: "pinvoyager://auth/callback?code=single-use-code&state=\(pending.state)"
   )!
+  await #expect(throws: AuthenticationError.invalidAttempt) {
+    try await authentication.completeReauthentication(callback, pending: pending)
+  }
   let reply = try await authentication.complete(callback, pending: pending)
   #expect(reply.user.id == accountId)
   #expect(await credentials.read(accountId: accountId)?.token == "opaque-app-session")
@@ -36,6 +39,7 @@ func completedAuthenticationIsSingleUseAndStoresOnlyAppSession() async throws {
     JSONSerialization.jsonObject(with: await transport.requests[0].httpBody!) as? [String: String]
   )
   #expect(body["mode"] == "sign_in")
+  #expect(body["callback_identifier"] == "pinvoyager")
   #expect(body["challenge"]?.count == 43)
   #expect(body["verifier"] == nil)
 }

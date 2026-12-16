@@ -319,6 +319,16 @@ public actor SyncCoordinator {
     } else {
       published = nil
     }
+    try await persist(receipt, operation: operation, generation: generation, published: published)
+  }
+
+  // Persist the receipt and any independently confirmed visibility together.
+  func persist(
+    _ receipt: OperationReceipt,
+    operation: OutboxOperation,
+    generation: Int,
+    published: Bool?
+  ) async throws {
     try await store.update(accountId: operation.accountId) { state in
       guard state.account.generation == generation, state.account.access == .unlocked,
         let index = state.operations.firstIndex(where: { $0.id == operation.id })

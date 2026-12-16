@@ -63,6 +63,10 @@ public actor TemporaryImageCache: ImageCaching {
     }
   }
 
+  static func entry(_ url: URL, values: URLResourceValues) -> (url: URL, size: Int64, date: Date) {
+    (url, FileVault.byteCount(values), values.contentModificationDate ?? .distantPast)
+  }
+
   private func entries() throws -> [(url: URL, size: Int64, date: Date)] {
     try FileManager.default.contentsOfDirectory(
       at: directory,
@@ -71,7 +75,7 @@ public actor TemporaryImageCache: ImageCaching {
     .filter { $0.pathExtension == "cache" }
     .map { url in
       let values = try url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
-      return (url, Int64(values.fileSize ?? 0), values.contentModificationDate ?? .distantPast)
+      return Self.entry(url, values: values)
     }
   }
 

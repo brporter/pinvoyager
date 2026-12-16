@@ -76,17 +76,9 @@ public actor PhotoPreparer {
         ] as CFDictionary
       )
     else { throw FileVaultError.unsupportedFormat }
-    let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] ?? [:]
-    var metadata: [CFString: Any] = [
-      kCGImageDestinationLossyCompressionQuality: 0.8,
-      kCGImagePropertyOrientation: 1,
-    ]
-    metadata[kCGImagePropertyGPSDictionary] = properties[kCGImagePropertyGPSDictionary]
-    if let exif = properties[kCGImagePropertyExifDictionary] as? [CFString: Any],
-      let captured = exif[kCGImagePropertyExifDateTimeOriginal]
-    {
-      metadata[kCGImagePropertyExifDictionary] = [kCGImagePropertyExifDateTimeOriginal: captured]
-    }
+    let metadata = Self.copyMetadata(
+      CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+    )
     let url = URL.temporaryDirectory.appendingPathComponent("Smaller-\(UUID()).jpg")
     guard
       let destination = CGImageDestinationCreateWithURL(
@@ -97,7 +89,26 @@ public actor PhotoPreparer {
       )
     else { throw FileVaultError.unsupportedFormat }
     CGImageDestinationAddImage(destination, image, metadata as CFDictionary)
-    guard CGImageDestinationFinalize(destination) else {
+    return try Self.finishCopy(url, finalized: CGImageDestinationFinalize(destination))
+  }
+
+  static func copyMetadata(_ input: [CFString: Any]?) -> [CFString: Any] {
+    let properties = input ?? [:]
+    var metadata: [CFString: Any] = [
+      kCGImageDestinationLossyCompressionQuality: 0.8,
+      kCGImagePropertyOrientation: 1,
+    ]
+    metadata[kCGImagePropertyGPSDictionary] = properties[kCGImagePropertyGPSDictionary]
+    if let exif = properties[kCGImagePropertyExifDictionary] as? [CFString: Any],
+      let captured = exif[kCGImagePropertyExifDateTimeOriginal]
+    {
+      metadata[kCGImagePropertyExifDictionary] = [kCGImagePropertyExifDateTimeOriginal: captured]
+    }
+    return metadata
+  }
+
+  static func finishCopy(_ url: URL, finalized: Bool) throws -> URL {
+    guard finalized else {
       try? FileManager.default.removeItem(at: url)
       throw FileVaultError.unsupportedFormat
     }

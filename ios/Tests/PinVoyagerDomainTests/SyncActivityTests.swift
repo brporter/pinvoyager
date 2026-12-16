@@ -75,3 +75,16 @@ func syncActivityGroupsVoyagesAndExpiresOnlyCompletedPresentationRows() {
   #expect(activity.rows(for: .completed)[0].voyageId == nil)
   #expect(operations.count == 9)
 }
+
+@Test
+func accountWideActivitySortsBeforeVoyagesAndUsesStableIdentifiers() {
+  let account = UUID()
+  let ids = [UUID(), UUID()].sorted { $0.uuidString < $1.uuidString }
+  let section = SyncActivity.Section.waiting
+  #expect(section.id == section)
+  let expected: [UUID?] = [nil, ids[0], ids[1]]
+  let operations = expected.reversed().map {
+    OutboxOperation(accountId: account, generation: 0, voyageId: $0, kind: .deleteVoyage)
+  }
+  #expect(SyncActivity(operations: operations).rows(for: section).map(\.id) == expected)
+}

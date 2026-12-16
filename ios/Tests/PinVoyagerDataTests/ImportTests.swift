@@ -293,3 +293,44 @@ func retryingAReplacementRequiresConsentAndRetainsTheOriginalUntilPrepared() asy
   }
   #expect(try await store.read(accountId: account).operations.isEmpty)
 }
+
+@Test
+func missingReplacementAndLargerDerivedPhotoKeepTheOriginal() async throws {
+  let directory = try temporaryDirectory()
+  defer { try? FileManager.default.removeItem(at: directory) }
+  let vault = try FileVault(root: directory)
+  let state = workspaceWithPhotos()
+  let account = state.account.id
+  let original = state.photos[0]
+  let source = try #require(original.source)
+  let fixture = Fixtures.directory("images").appendingPathComponent("quadrants-rgb.heic")
+  try await vault.write(
+    Data(contentsOf: fixture),
+    relativePath: source.relativePath,
+    accountId: account
+  )
+  let store = try CoreDataWorkspaceStore(url: nil)
+  try await store.insert(state)
+  let importer = PhotoImportService(store: store, vault: vault)
+  await #expect(throws: FileVaultError.missingSource) {
+    try await importer.replace(
+      FixturePhotoSource(filename: "missing.jpg", fails: false),
+      accountId: account,
+      photoId: UUID(),
+      maxBytes: 25000000
+    )
+  }
+  // The recorded size is only 10 bytes. No JPEG can be a smaller replacement.
+  await #expect(throws: ValidationError.self) {
+    try await importer.makeSmallerCopy(
+      accountId: account,
+      photoId: original.id,
+      maxBytes: 25000000,
+      maxDimension: 32
+    )
+  }
+  #expect(try await store.read(accountId: account).photos.count == state.photos.count)
+  #expect(
+    try await vault.read(source.relativePath, accountId: account) == Data(contentsOf: fixture)
+  )
+}

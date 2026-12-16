@@ -187,7 +187,7 @@ public actor NativeAuthentication {
       let purpose: String?
       let state: String
       let challenge: String
-      let callbackIdentifier = "pinvoyager"
+      let callbackIdentifier: String
     }
     struct Reply: Decodable, Sendable {
       let attemptId: UUID
@@ -203,7 +203,8 @@ public actor NativeAuthentication {
           mode: deletionAccountId == nil ? (linkingAccountId == nil ? "sign_in" : "link") : nil,
           purpose: deletionAccountId == nil ? nil : "account_deletion",
           state: state,
-          challenge: challenge
+          challenge: challenge,
+          callbackIdentifier: "pinvoyager"
         )
       ),
       accountId: linkingAccountId ?? deletionAccountId

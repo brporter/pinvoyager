@@ -165,7 +165,7 @@ public actor BackgroundUploadService: UploadSubmitting {
     let boundary = "PinVoyager-\(operation.id)"
     let multipart: MultipartBody
     if FileManager.default.fileExists(atPath: destination.path) {
-      let size = Int64(try destination.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0)
+      let size = FileVault.byteCount(try destination.resourceValues(forKeys: [.fileSizeKey]))
       guard size <= maxBytes else { throw FileVaultError.tooLarge }
       multipart = MultipartBody(
         url: destination,
