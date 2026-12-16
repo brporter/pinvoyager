@@ -254,3 +254,17 @@ async fn status(
         json!({"status":status,"retain_until":expires}),
     ))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[sqlx::test]
+    async fn a_deleted_account_cannot_lock_a_pending_deletion(pool: sqlx::PgPool) {
+        let mut tx = pool.begin().await.expect("start transaction");
+        assert!(matches!(
+            lock_account(&mut tx, Uuid::now_v7()).await,
+            Err(AppError::Unauthorized)
+        ));
+    }
+}

@@ -59,7 +59,7 @@ fn test_state() -> AppState {
     )
 }
 
-fn test_state_with_pool(pool: PgPool) -> AppState {
+pub(super) fn test_state_with_pool(pool: PgPool) -> AppState {
     test_state_with_config(pool, test_config())
 }
 
@@ -516,4 +516,42 @@ async fn shutdown_observation_starts_before_the_listener_is_bound() {
         observed_before_bind,
         "the process must install signal handlers before announcing a listener"
     );
+}
+
+#[tokio::test]
+async fn a_malformed_connection_does_not_interrupt_following_requests() {
+    use tokio::io::AsyncReadExt as _;
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
+    let address = listener.local_addr().expect("address");
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(serve_router(
+        listener,
+        router(test_state()),
+        async {
+            stopped.await.expect("shutdown signal");
+        },
+        Duration::from_secs(2),
+    ));
+    let mut client = tokio::net::TcpStream::connect(address)
+        .await
+        .expect("connect");
+    client
+        .write_all(b"not a request\r\n\r\n")
+        .await
+        .expect("send malformed request");
+    let mut response = String::new();
+    tokio::time::timeout(Duration::from_secs(5), client.read_to_string(&mut response))
+        .await
+        .expect("bad connection closes")
+        .expect("HTTP response");
+    assert!(response.starts_with("HTTP/1.1 400"));
+    assert_eq!(
+        reqwest::get(format!("http://{address}/health"))
+            .await
+            .expect("healthy listener")
+            .status(),
+        StatusCode::OK
+    );
+    stop.send(()).expect("shutdown");
+    server.await.expect("server task").expect("server");
 }

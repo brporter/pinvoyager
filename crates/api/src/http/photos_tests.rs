@@ -1649,3 +1649,26 @@ async fn suspension_after_authentication_prevents_photo_deletion(pool: PgPool) {
             .is_some()
     );
 }
+
+#[sqlx::test]
+async fn a_delete_that_no_longer_matches_does_not_schedule_cleanup(pool: PgPool) {
+    let owner = crate::db::repo::users::create(&pool, None, None)
+        .await
+        .expect("owner");
+    let photo = create_photo_for_test(&pool, owner.id, &"d".repeat(64)).await;
+    let mut tx = pool.begin().await.expect("begin");
+    // Simulate the row disappearing between the initial lookup and DELETE RETURNING.
+    sqlx::query("CREATE FUNCTION skip_delete() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$")
+        .execute(&mut *tx).await.expect("create function");
+    sqlx::query("CREATE TRIGGER skip_delete BEFORE DELETE ON photos FOR EACH ROW EXECUTE FUNCTION skip_delete()")
+        .execute(&mut *tx).await.expect("create trigger");
+    assert!(matches!(
+        destroy_in(&mut tx, owner.id, photo.id, None, None).await,
+        Err(AppError::NotFound)
+    ));
+    let pending: i64 = sqlx::query_scalar("SELECT count(*) FROM photo_cleanup")
+        .fetch_one(&mut *tx)
+        .await
+        .expect("cleanup queue");
+    assert_eq!(pending, 0);
+}

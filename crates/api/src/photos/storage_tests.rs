@@ -306,6 +306,11 @@ async fn removal_reports_filesystem_errors_for_directories() {
 
 #[tokio::test]
 async fn discarding_a_directory_is_best_effort() {
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_test_writer()
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
     let dir = scratch_dir("discard-directory");
     let unexpected_directory = dir.join("not-a-file");
     std::fs::create_dir(&unexpected_directory).expect("create directory");
@@ -389,6 +394,11 @@ async fn cross_filesystem_copy_reports_a_missing_source() {
 
 #[tokio::test]
 async fn a_cross_device_rename_error_selects_the_copy_fallback() {
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_test_writer()
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
     let dir = scratch_dir("cross-device-rename-fallback");
     let source = dir.join("upload.tmp");
     let destination = dir.join("store/original");

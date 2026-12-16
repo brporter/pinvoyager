@@ -4,7 +4,7 @@ The native Swift package and Xcode project add domain, persistence, media,
 transport, synchronization, main-actor model, and simulator UI suites. Run
 `ios/Scripts/test.sh` with full Xcode selected; see [iOS setup](ios-running.md)
 for signed Keychain tests and complete production Swift coverage. The script
-requires at least 95% executable-line coverage across production Swift, including
+requires 100% executable-line coverage across production Swift, including
 native adapters and UI. Physical-device/system acceptance remains unfinished.
 [Implementation status](ios-implementation.md) records test results and release
 requirements for the native client and implemented backend protocol.
@@ -38,10 +38,10 @@ npm --prefix web run build
 
 `cargo coverage` is the alias in `.cargo/config.toml` and requires
 `cargo-llvm-cov`. CI uses Rust 1.99.1 and cargo-llvm-cov 0.9.1. Use these versions
-for comparable LLVM region counts when testing locally. It fails below 95% lines, functions, or regions. Stable Rust
+for comparable LLVM region counts when testing locally. It requires 100% lines and at least 95% functions and regions. Stable Rust
 does not provide the nightly branch instrumentation; meaningful conditionals
 require tests for both outcomes. Frontend coverage requires 95% statements,
-branches, functions, and lines across production TypeScript modules. Its
+branches and functions, and 100% lines across production TypeScript modules. Its
 exclusions cover declarations, tests, fixtures, mocks, and test setup, not
 production features. No production instrumentation exclusion is configured.
 
@@ -108,21 +108,17 @@ after its readiness message; they do not signal the shared test runner.
 transform and Mercator projection. It does not require WebGL. Component tests
 continue to use the map substitute for DOM and interaction checks.
 
-`.github/workflows/checks.yml` runs web formatting, types, lint, coverage, and
+`.github/workflows/verify.yml` runs web formatting, types, lint, coverage, and
 build, plus Rust formatting, Clippy, and database/native-image coverage on stable
 Rust. CI also runs non-UI Swift package and application tests through
 `IOS_UI_TESTS=0 ios/Scripts/test.sh`. iOS UI tests are temporarily local-only
-because hosted simulator runs are unreliable. This reduced iOS suite publishes
-coverage without enforcing the app-wide 95% Swift threshold; the complete local
-iOS suite retains that requirement. No production sources are excluded. See
+because hosted simulator runs are unreliable. CI requires 100% aggregate executable line coverage across app and package sources. See
 [iOS test commands](ios-running.md) for both modes. CI retains coverage reports
-as workflow artifacts. Generated reports are
-ignored and are not maintained documentation.
+as workflow artifacts.
 
-Checks runs directly for pull requests and pushes to branches other than `main`.
-On pushes to `main`, `.github/workflows/deploy.yml` calls the same workflow and
-publishes images only after it passes. Excluding `main` from the standalone Checks
-push trigger avoids running the same checks twice for each push to `main`.
+PRs run verification and build both container images. After a successful merge,
+the publishing workflow verifies the PR and its required check before pushing
+both images to GHCR.
 
 Both workflows select JavaScript actions that declare the Node.js 24 runtime:
 `actions/checkout@v5`, `actions/setup-node@v5`, `actions/upload-artifact@v6`,

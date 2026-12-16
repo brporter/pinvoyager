@@ -39,6 +39,7 @@ func anEditorCanSaveAnArmedVoyagesWorkingCopyWithoutChangingPublicationConsent()
     repository: LocalRepository(store: store)
   )
   let changed = VoyageFields(title: "Keep these local edits", description: nil)
+  try await editor.saveWorkingCopy(voyage.fields)
   try await editor.saveWorkingCopy(changed)
   let saved = try await store.read(accountId: state.account.id)
   #expect(saved.voyages[0].fields == voyage.fields)
@@ -189,6 +190,10 @@ func bulkRemovalUndoIsAtomicAndStopsOnceAnyRemovalHasBeenSubmitted() async throw
     voyageId: state.voyages[0].id,
     photoIds: ids
   )
+  let removed = try await store.read(accountId: state.account.id)
+  #expect(removed.canUndoPhotoRemoval(ids))
+  #expect(!removed.canUndoPhotoRemoval([]))
+  #expect(!removed.canUndoPhotoRemoval(ids.union([UUID()])))
   try await repository.undoPhotoRemovals(
     accountId: state.account.id,
     voyageId: state.voyages[0].id,
@@ -212,6 +217,8 @@ func bulkRemovalUndoIsAtomicAndStopsOnceAnyRemovalHasBeenSubmitted() async throw
     )
     current.operations[index].state = .submitted
   }
+  let submitted = try await store.read(accountId: state.account.id)
+  #expect(!submitted.canUndoPhotoRemoval(ids))
   await #expect(throws: ValidationError.self) {
     try await repository.undoPhotoRemovals(
       accountId: state.account.id,
@@ -247,11 +254,14 @@ func voyageDeletionUndoRestoresOnlyThePhotosAndOperationsActiveBeforeDeletion() 
   try await store.insert(state)
   let repository = LocalRepository(store: store)
   try await repository.deleteVoyage(accountId: state.account.id, voyageId: state.voyages[0].id)
+  let pending = try await store.read(accountId: state.account.id)
+  #expect(pending.canUndoVoyageDeletion(state.voyages[0].id))
   try await repository.undoVoyageDeletion(
     accountId: state.account.id,
     voyageId: state.voyages[0].id
   )
   let restored = try await store.read(accountId: state.account.id)
+  #expect(!restored.canUndoVoyageDeletion(state.voyages[0].id))
   #expect(restored.voyages[0].deleted == false)
   #expect(restored.photos.first { $0.id == state.photos[0].id }?.deleted == true)
   #expect(restored.photos(for: state.voyages[0].id).count == 2)
@@ -263,6 +273,8 @@ func voyageDeletionUndoRestoresOnlyThePhotosAndOperationsActiveBeforeDeletion() 
     current.operations[index].request = MutationRequest(method: "DELETE", path: "/submitted-delete")
     current.operations[index].state = .submitted
   }
+  let sent = try await store.read(accountId: state.account.id)
+  #expect(!sent.canUndoVoyageDeletion(state.voyages[0].id))
   await #expect(throws: ValidationError.self) {
     try await repository.undoVoyageDeletion(
       accountId: state.account.id,
@@ -379,4 +391,55 @@ func aDefinitivePublicationRejectionAllowsLocalCancellationOrAFreshReview() asyn
         .allSatisfy { $0.state == .canceled }
     )
   }
+}
+
+@Test
+func attentionCountCombinesPhotoAndOutboxFailuresWithoutCountingTheSameUploadTwice() {
+  var state = workspaceWithPhotos()
+  let voyage = state.voyages[0]
+  var upload = OutboxOperation(
+    accountId: state.account.id,
+    generation: 0,
+    voyageId: voyage.id,
+    kind: .upload(photoId: state.photos[0].id, publicConsent: false)
+  )
+  upload.state = .attention
+  var edit = OutboxOperation(
+    accountId: state.account.id,
+    generation: 0,
+    voyageId: voyage.id,
+    kind: .edit(voyage.fields)
+  )
+  edit.state = .conflict
+  state.operations = [upload, edit]
+  state.photos[0].transfer = .needsAttention
+  state.photos[1].variant = .failed
+  state.photos[2].transfer = .needsSource
+  state.photos[2].deleted = true
+  #expect(state.attentionCount == 3)
+  state.photos[2].deleted = false
+  #expect(state.attentionCount == 4)
+}
+
+@Test
+func missingVoyageAndMissingProfileNamePreventChangesAndPublication() async throws {
+  var state = workspaceWithPhotos()
+  state.account.profile.displayName = nil
+  let account = state.account.id
+  let voyage = state.voyages[0].id
+  let store = try CoreDataWorkspaceStore(url: nil)
+  try await store.insert(state)
+  let repository = LocalRepository(store: store)
+  await #expect(throws: WorkspaceError.missingVoyage) {
+    try await repository.reorder(accountId: account, voyageId: UUID(), photoIds: [])
+  }
+  await #expect(throws: WorkspaceError.missingVoyage) {
+    try await repository.setUploadsPaused(accountId: account, voyageId: UUID(), paused: true)
+  }
+  await #expect(throws: ValidationError.self) {
+    try await repository.queuePublication(accountId: account, voyageId: voyage)
+  }
+  let current = try await store.read(accountId: account)
+  #expect(current.publicationIntents.isEmpty)
+  #expect(current.operations.isEmpty)
 }

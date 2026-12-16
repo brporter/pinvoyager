@@ -228,3 +228,22 @@ async fn orphan_sweep_removes_old_unreferenced_files_only(pool: PgPool) {
     );
     assert!(unrelated.exists());
 }
+
+#[sqlx::test]
+async fn unreadable_temporary_tree_does_not_block_due_deletions(pool: PgPool) {
+    let scratch = ScratchDir::new("temporary-cleanup-failure");
+    std::fs::write(scratch.path().join("tmp"), b"not a directory").expect("obstruct tmp");
+    let mut connection = pool.acquire().await.expect("connection");
+    schedule(&mut connection, &"b".repeat(64))
+        .await
+        .expect("schedule");
+    drop(connection);
+    let subscriber = tracing_subscriber::fmt().with_test_writer().finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    sweep_due(&pool, scratch.path()).await.expect("cleanup");
+    let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM photo_cleanup")
+        .fetch_one(&pool)
+        .await
+        .expect("remaining");
+    assert_eq!(remaining, 0);
+}

@@ -44,9 +44,8 @@ run_tests() {
 if [[ "$ui_tests" == 0 ]]; then
   run_tests "$phone_id" "$result_path" \
     -parallel-testing-enabled NO -skip-testing:PinVoyagerUITests
-  # App-wide coverage includes SwiftUI journeys exercised only by the local full suite.
   python3 ios/Scripts/coverage.py "$result_path" --derived-data ios/.derivedData \
-    --profile-directory "${result_path%.xcresult}-profiles" --report-only
+    --profile-directory "${result_path%.xcresult}-profiles"
   exit 0
 fi
 ipad_id="${2:-$(choose_device iPad)}"

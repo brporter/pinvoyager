@@ -406,3 +406,40 @@ func canonicalProfilesRejectAnotherTravelersIdentity() async throws {
   )
   await #expect(throws: WorkspaceError.malformedReceipt) { try await client.profile(id.uuidString) }
 }
+
+@Test
+func visibilityChecksUseTheCurrentAccountAndRefreshAfterPublication() async throws {
+  let account = UUID()
+  let voyage = UUID()
+  let credentials = TestCredentials()
+  await credentials.save(SessionCredential(accountId: account, token: "session"))
+  let transport = StubHTTP([
+    HTTPResponse(status: 200, body: Data(#"{"published":false}"#.utf8)),
+    HTTPResponse(status: 200, body: Data(#"{"published":true}"#.utf8)),
+  ])
+  let remote = NativeSyncRemote(
+    client: APIClient(origin: try testOrigin(), transport: transport, credentials: credentials),
+    accountId: account
+  )
+  #expect(try await remote.isPublished(voyageId: voyage) == false)
+  #expect(try await remote.isPublished(voyageId: voyage))
+  let requests = await transport.requests
+  #expect(requests.count == 2)
+  for request in requests {
+    #expect(request.httpMethod == "GET")
+    #expect(request.url?.path == "/api/voyages/\(voyage)")
+    #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer session")
+  }
+}
+
+@Test
+func authenticationAndStorageFailuresOfferRecoveryInstructions() {
+  #expect(
+    AuthenticationError.invalidAttempt.errorDescription
+      == AuthenticationError.invalidCallback.errorDescription
+  )
+  #expect(AuthenticationError.invalidAttempt.localizedDescription.contains("new sign-in attempt"))
+  #expect(AuthenticationError.signInRequired.localizedDescription.contains("resume syncing"))
+  #expect(AuthenticationError.canceled.localizedDescription == "Sign-in canceled.")
+  #expect(FileVaultError.insufficientSpace.localizedDescription.contains("Free space"))
+}

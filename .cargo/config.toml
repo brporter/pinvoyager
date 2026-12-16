@@ -1,4 +1,4 @@
 [alias]
 # Requires cargo-llvm-cov and the PostgreSQL setup from docs/running.md.
 # Use stable Rust metrics; branch outcomes are tested directly.
-coverage = "llvm-cov --workspace --fail-under-lines 95 --fail-under-functions 95 --fail-under-regions 95"
+coverage = "llvm-cov --workspace --fail-uncovered-lines 0 --fail-under-functions 95 --fail-under-regions 95"

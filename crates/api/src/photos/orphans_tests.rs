@@ -251,3 +251,30 @@ fn non_unicode_and_root_paths_cannot_be_interpreted_as_content_hashes() {
         .is_none()
     );
 }
+
+#[sqlx::test]
+async fn blocked_tree_stops_discovery_and_failed_rechecks_preserve_originals(pool: PgPool) {
+    let scratch = ScratchDir::new("blocked-content");
+    let root = scratch.path();
+    let bad_root = root.join("bad-root");
+    std::fs::write(&bad_root, b"not a directory").expect("fixture");
+    assert!(sweep(&pool, &bad_root).await.is_err());
+
+    let hash = ContentHash::try_from("ac".repeat(32)).expect("hash");
+    let path = storage::variant_path(root, &hash, VariantKind::Display);
+    aged_file(&path, SystemTime::now() - MINIMUM_AGE * 2);
+    let blocked = root.join("originals");
+    std::fs::write(&blocked, b"obstructed").expect("fixture");
+    let mut stats = ScanStats::default();
+    let mut candidates = HashSet::from([hash]);
+    clean_batch(&pool, root, SystemTime::now(), &mut candidates, &mut stats)
+        .await
+        .expect("record cleanup failure");
+    assert_eq!((stats.errors, stats.removed), (1, 0));
+    assert!(path.exists());
+    std::fs::remove_file(blocked).expect("clear obstruction");
+    let subscriber = tracing_subscriber::fmt().with_test_writer().finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    assert_eq!(sweep(&pool, root).await.expect("retry").removed, 1);
+    assert!(!path.exists());
+}

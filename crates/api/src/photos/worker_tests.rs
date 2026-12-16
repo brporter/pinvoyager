@@ -143,6 +143,11 @@ async fn a_closed_receiver_releases_a_claim_from_a_waiting_sender() {
 
 #[test]
 fn derive_writes_all_variants_from_one_original() {
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_test_writer()
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
     let scratch = ScratchDir::new("worker-derive");
     let root = scratch.path();
     let hash = ContentHash::try_from("ab".repeat(32)).expect("valid fixture hash");
@@ -569,4 +574,21 @@ async fn cleanup_progresses_while_recovery_waits_for_queue_capacity(pool: PgPool
         cleaned.is_ok(),
         "cleanup must run while recovery is blocked by a full queue"
     );
+}
+
+#[sqlx::test]
+async fn failed_orphan_discovery_does_not_close_the_worker_pool(pool: PgPool) {
+    let scratch = ScratchDir::new("worker-unreadable-content");
+    fs::write(scratch.path().join("originals"), b"obstructed").expect("obstruction");
+    tokio::time::pause();
+    let queue = spawn(pool, Arc::new(worker_config(scratch.path())));
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_secs(16)).await;
+    tokio::time::resume();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    queue
+        .enqueue(VariantJob::new(Uuid::now_v7()))
+        .await
+        .expect("accepts work");
+    queue.shutdown(Duration::from_secs(5)).await;
 }

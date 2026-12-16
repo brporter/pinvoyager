@@ -73,3 +73,29 @@ func credentialFailuresPropagateInsteadOfDroppingOrInventingSessions() async thr
   let add = KeychainCredentialStore(backend: StubSecurity())
   try await add.save(credential)
 }
+
+@Test
+func deletionRecoverySurfacesKeychainFailuresAndReadsThePersistedCapability() async throws {
+  let id = UUID()
+  let record = PendingAccountDeletion(
+    id: UUID(),
+    accountId: id,
+    statusCapability: "status",
+    status: .prepared,
+    expiresAt: Date(timeIntervalSince1970: 2_000_000_000)
+  )
+  let failure = KeychainDeletionRecoveryStore(
+    backend: StubSecurity(addStatus: errSecAuthFailed, deleteStatus: errSecAuthFailed)
+  )
+  await #expect(throws: KeychainError.self) { try await failure.save(record) }
+  await #expect(throws: KeychainError.self) { try await failure.remove(accountId: id) }
+  let bytes = try JSONEncoder().encode(record)
+  let readable = KeychainDeletionRecoveryStore(
+    backend: StubSecurity(copyStatus: errSecSuccess, copyValue: bytes as CFData)
+  )
+  #expect(try await readable.read(accountId: id) == record)
+  let list = KeychainDeletionRecoveryStore(
+    backend: StubSecurity(copyStatus: errSecSuccess, copyValue: [bytes] as CFArray)
+  )
+  #expect(try await list.all() == [record])
+}

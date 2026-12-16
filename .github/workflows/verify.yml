@@ -1,14 +1,46 @@
-name: Checks
+name: Pull request
 on:
-  push:
-    # Validate feature branches here; deploy.yml calls these same checks on main
-    # before publishing images, so a standalone main run would duplicate them.
-    branches-ignore: [main]
   pull_request:
-  workflow_call:
+    branches: [main]
+    types: [opened, reopened, synchronize, edited, ready_for_review]
 permissions:
   contents: read
+  pull-requests: read
+concurrency:
+  group: verify-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
 jobs:
+  attribution:
+    name: PR attribution
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/github-script@v8
+        with:
+          script: |
+            const pr = context.payload.pull_request
+            const attribution = /^Responsible: ([^@<>\r\n]+?) \(@([a-z0-9-]+)\)\s*$/im.exec(pr.body || '')
+            if (!attribution || !attribution[1].trim() || pr.user.type !== 'User' ||
+                pr.head.ref === 'main' || pr.head.ref === pr.base.ref) {
+              throw Error('Use a feature branch and name the responsible person as Responsible: Full Name (@login).')
+            }
+            const {data: owner} = await github.rest.users.getByUsername({username: attribution[2]})
+            if (owner.type !== 'User' || (owner.name && owner.name.trim() !== attribution[1].trim())) {
+              throw Error('Use the responsible person’s GitHub profile name and account.')
+            }
+            const commits = await github.paginate(github.rest.pulls.listCommits, {
+              ...context.repo, pull_number: pr.number, per_page: 100
+            })
+            if (commits.length !== pr.commits) throw Error('Cannot verify every commit. Split this PR.')
+            const disallowed = /codex|claude|copilot|co-authored-by:.*\[bot\]|generated (with|by).*\bai\b/i
+            const text = [pr.title, pr.body, pr.user.login, ...commits.flatMap(c =>
+              [c.commit.message, c.author?.login, c.commit.author?.name, c.commit.author?.email])]
+            if (text.some(value => disallowed.test(value || '')) || commits.some(c => c.author?.type === 'Bot')) {
+              throw Error('Use human attribution throughout the PR and its commits.')
+            }
+  container:
+    uses: ./.github/workflows/image.yml
+    with:
+      publish: false
   web:
     runs-on: ubuntu-24.04
     defaults:
@@ -97,12 +129,9 @@ jobs:
       - name: Check bundled policy sources and link configuration
         run: |
           python3 ios/Scripts/bundle-legal.py --check
-          python3 -m unittest discover -s ios/Scripts -p 'test_association.py'
-          python3 -m unittest discover -s ios/Scripts -p 'test_coverage.py'
-          python3 -m unittest discover -s ios/Scripts -p 'test_runner.py'
+          python3 -m unittest discover -s ios/Scripts -p 'test_*.py'
       - name: Check Google Swift formatting
         run: |
-          python3 -m unittest discover -s ios/Scripts -p 'test_format.py'
           swift format lint --strict --configuration ios/.swift-format --recursive \
             ios/Package.swift ios/Sources ios/Tests ios/PinVoyager \
             ios/PinVoyagerTests ios/PinVoyagerUITests
@@ -123,3 +152,14 @@ jobs:
           path: ios/TestResults/
           retention-days: 7
           if-no-files-found: ignore
+
+  verify:
+    name: Verify
+    runs-on: ubuntu-latest
+    if: always()
+    needs: [attribution, container, web, api, ios]
+    steps:
+      - name: Require every check to pass
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: jq -e 'all(.[]; .result == "success")' <<< "$RESULTS"

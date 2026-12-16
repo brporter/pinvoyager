@@ -130,3 +130,49 @@ func interruptedLocalFileDeletionResumesWithoutRemovingReferencedFiles() async t
   }
   #expect(try await store.read(accountId: state.account.id).pendingFileRemovals == ["../outside"])
 }
+
+@Test
+func localDiscardRequiresAConflictForRemoteLossAndHonorsArmedConsent() async throws {
+  let directory = try temporaryDirectory()
+  defer { try? FileManager.default.removeItem(at: directory) }
+  let vault = try FileVault(root: directory)
+  var state = workspaceWithPhotos(remote: true)
+  let account = state.account.id
+  let voyage = state.voyages[0]
+  var intent = try PublicationIntent.review(voyage: voyage, photos: state.photos, at: Date())
+  intent.serverId = UUID()
+  intent.status = .processing
+  state.publicationIntents = [intent]
+  let store = try CoreDataWorkspaceStore(url: nil)
+  try await store.insert(state)
+  let service = LocalDiscardService(store: store, vault: vault) { _ in }
+  await #expect(throws: WorkspaceError.missingVoyage) {
+    try await service.discardUnavailable(accountId: account, voyageId: UUID())
+  }
+  await #expect(throws: WorkspaceError.publicationArmed) {
+    try await service.discardUnavailable(accountId: account, voyageId: voyage.id)
+  }
+  try await store.update(accountId: account) { current in
+    current.publicationIntents[0].status = .canceled
+  }
+  await #expect(throws: WorkspaceError.invalidOrder) {
+    try await service.discardUnavailable(accountId: account, voyageId: voyage.id)
+  }
+  let unchanged = try await store.read(accountId: account)
+  #expect(unchanged.photos(for: voyage.id) == state.photos(for: voyage.id))
+  try await store.update(accountId: account) { current in
+    var conflict = OutboxOperation(
+      accountId: account,
+      generation: 0,
+      voyageId: voyage.id,
+      kind: .edit(voyage.fields)
+    )
+    conflict.state = .conflict
+    current.operations = [conflict]
+  }
+  try await service.discardUnavailable(accountId: account, voyageId: voyage.id)
+  let discarded = try await store.read(accountId: account)
+  #expect(discarded.voyages[0].deleted)
+  #expect(discarded.operations[0].state == .canceled)
+  #expect(discarded.publicationIntents[0].status == .needsReview)
+}

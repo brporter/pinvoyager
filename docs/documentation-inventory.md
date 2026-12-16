@@ -71,7 +71,7 @@ account deletion when fresh Apple authorization is unavailable.
 | [`dev/otel-collector.yaml`](../dev/otel-collector.yaml) | Development OTLP processing/export configuration. |
 | [`design/tokens.css`](../design/tokens.css), [`design/components.css`](../design/components.css) | Runtime visual tokens and component styles imported by the application. |
 | [`Cargo.toml`](../Cargo.toml), [`crates/api/Cargo.toml`](../crates/api/Cargo.toml), [`web/package.json`](../web/package.json) | Build profiles, dependency requirements, and executable commands. |
-| [`.github/workflows/checks.yml`](../.github/workflows/checks.yml) | Automated frontend/backend checks and coverage thresholds. |
+| [`.github/workflows/verify.yml`](../.github/workflows/verify.yml) | Automated frontend/backend checks and coverage thresholds. |
 | [`web/.prettierrc.json`](../web/.prettierrc.json), [`web/.prettierignore`](../web/.prettierignore) | Frontend formatting rules and generated-file exclusions. |
 | [`ios/.swift-format`](../ios/.swift-format), [`ios/Scripts/test_format.py`](../ios/Scripts/test_format.py) | Google-compatible Swift formatter settings and executable formatting examples. |
 | [`.cargo/config.toml`](../.cargo/config.toml), [`web/vitest.config.ts`](../web/vitest.config.ts) | Coverage commands, inclusion rules, and thresholds. |

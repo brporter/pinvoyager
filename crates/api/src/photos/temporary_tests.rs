@@ -67,3 +67,21 @@ fn sweeps_skip_symlinks_and_files_with_other_names_or_extensions() {
     );
     assert_eq!(std::fs::read(target).expect("target remains"), b"keep");
 }
+
+#[test]
+fn dropping_a_lease_never_recursively_deletes_an_obstructing_directory() {
+    let scratch = ScratchDir::new("temporary-drop-obstruction");
+    let path = scratch.path().join("blocked.part");
+    std::fs::create_dir(&path).expect("obstruction");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("runtime");
+    drop(Lease {
+        path: path.clone(),
+        file: None,
+        runtime: runtime.handle().clone(),
+        reservation: None,
+    });
+    drop(runtime);
+    assert!(path.is_dir());
+}

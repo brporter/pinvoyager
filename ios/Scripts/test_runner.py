@@ -53,7 +53,7 @@ class TestRunnerTests(unittest.TestCase):
             self.assertEqual(arguments.count("test"), 1)
             self.assertFalse(stale.exists())
             coverage = json.loads((root / "coverage-args.json").read_text())
-            self.assertIn("--report-only", coverage)
+            self.assertNotIn("--report-only", coverage)
             self.assertEqual(coverage.count("--profile-directory"), 1)
             snapshot = root / coverage[coverage.index("--profile-directory") + 1]
             self.assertTrue((snapshot / "current/Coverage.profdata").is_file())

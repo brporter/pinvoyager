@@ -143,3 +143,61 @@ func uncertainPreparationKeepsItsRecoveryCapabilityUntilItCanBeRetried() async t
   }
   #expect(await recovery.read(accountId: account) == original)
 }
+
+@Test
+func preparationErasesProofsAndConfirmationPersistsOnlyValidatedResults() async throws {
+  let account = UUID()
+  let id = UUID()
+  let recovery = MemoryDeletionRecovery()
+  let credentials = TestCredentials()
+  await credentials.save(SessionCredential(accountId: account, token: "session"))
+  let transport = StubHTTP([
+    response(200, #"{"status":"confirming"}"#),
+    response(200, #"{"id":"\#(id)","status":"prepared","expires_at":"invalid"}"#),
+    response(200, #"{"id":"\#(id)","status":"prepared","expires_at":"2099-01-01T00:00:00Z"}"#),
+    response(200, #"{"id":"\#(UUID())","status":"complete"}"#),
+    response(200, #"{"status":"prepared"}"#),
+    response(200, #"{"id":"\#(id)","status":"deleting"}"#),
+  ])
+  let service = AccountDeletionService(
+    client: APIClient(origin: try testOrigin(), transport: transport, credentials: credentials),
+    recovery: recovery
+  )
+  await #expect(throws: WorkspaceError.missing) { try await service.refresh(accountId: account) }
+  await #expect(throws: AuthenticationError.self) { try await service.confirm(accountId: account) }
+  let pending = PendingAccountDeletion(
+    id: id,
+    accountId: account,
+    statusCapability: "status",
+    proofToken: "proof",
+    appleProofToken: "apple",
+    status: .preparing,
+    expiresAt: Date().addingTimeInterval(300)
+  )
+  await recovery.save(pending)
+  await #expect(throws: ValidationError.self) {
+    try await service.prepare(accountId: account, proofToken: "other")
+  }
+  await #expect(throws: WorkspaceError.malformedReceipt) {
+    try await service.refresh(accountId: account)
+  }
+  await #expect(throws: WorkspaceError.malformedReceipt) {
+    try await service.retryPreparation(accountId: account)
+  }
+  #expect(await recovery.read(accountId: account) == pending)
+  let prepared = try await service.retryPreparation(accountId: account)
+  #expect(prepared.status == .prepared)
+  #expect(prepared.appleProofToken == nil && prepared.proofToken == nil)
+  #expect(await recovery.read(accountId: account) == prepared)
+  await #expect(throws: AuthenticationError.self) {
+    try await service.retryPreparation(accountId: account)
+  }
+  await #expect(throws: WorkspaceError.malformedReceipt) {
+    try await service.confirm(accountId: account)
+  }
+  #expect(await recovery.read(accountId: account)?.status == .confirming)
+  #expect(try await service.refresh(accountId: account).status == .prepared)
+  #expect(try await service.confirm(accountId: account).status == .deleting)
+  #expect(await recovery.read(accountId: account)?.status == .deleting)
+  #expect(await transport.requests.last?.url?.path == "/api/me/deletion-requests/\(id)/confirm")
+}

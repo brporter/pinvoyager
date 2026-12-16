@@ -688,3 +688,33 @@ async fn deletion_status_rejects_duplicate_capabilities_and_cleanup_outages_rema
             .expect("cleanup recovers");
     }
 }
+
+#[sqlx::test]
+async fn confirming_an_in_progress_deletion_reports_the_saved_state(pool: PgPool) {
+    let client = Client::new(pool).await;
+    let receipt = Uuid::now_v7();
+    sqlx::query("INSERT INTO account_deletions(id,account_id,request_hash,status_hash,state,expires_at) VALUES($1,$2,'x','y','deleting',now()-interval '1 minute')")
+        .bind(receipt).bind(client.user_id).execute(&client.pool).await.expect("deletion in progress");
+    let response = client
+        .request(
+            "POST",
+            &format!("/api/me/deletion-requests/{receipt}/confirm"),
+            None,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    assert_eq!(
+        body(response).await,
+        json!({"id":receipt, "status":"deleting"})
+    );
+    assert_eq!(
+        client
+            .request("GET", "/api/me", None, None, None)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+}

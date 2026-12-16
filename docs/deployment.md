@@ -1,15 +1,12 @@
 # Production deployment
 
 Pinvoyager runs on `shell.betaporter.dev` at `https://pinvoyager.com`.
-The shared Caddy service terminates TLS. `www.pinvoyager.com` redirects to the
+The reverse proxy terminates TLS. `www.pinvoyager.com` redirects to the
 canonical domain while preserving the request path and query.
 
 ## Images and updates
 
-`.github/workflows/deploy.yml` runs on pushes to `main` and manual dispatches.
-It runs the reusable `checks.yml` workflow (including the owner-authorized 95%
-coverage thresholds) before publishing two Linux amd64
-images to GHCR, each tagged with the commit SHA and `latest`:
+The PR workflow tests and builds both Linux amd64 images.
 
 - `ghcr.io/brporter/pinvoyager-api`: the release Rust API from `Dockerfile`,
   running as uid 10001 with the native HEIC decoder and WebP encoder.
@@ -24,21 +21,13 @@ The browser fetches tiles directly; preserve the visible attribution required
 by the chosen provider. The current UI displays OpenStreetMap attribution.
 See [tile behavior](osm-tile-policy.md) and constraint D4.
 
-CI publishes image candidates to GHCR. Copy the digest from the successful
-workflow summary into `pinvoyager.api`, `pinvoyager.frontend` in [shared/images.json](https://github.com/brporter/shared/blob/main/images.json).
-Merge a separate PR there to deploy. Publishing a tag leaves production unchanged.
-[Shared](https://github.com/brporter/shared) owns production Compose files, routes and rollback.
+After a verified PR merges into main, CI publishes `ghcr.io/brporter/pinvoyager-api` and `ghcr.io/brporter/pinvoyager-web` with the merge SHA and `latest` tags. Use the digest in the workflow summary for a reproducible release.
 
 Keep the API and frontend compatible during independent upgrades.
 
 ## VM configuration
 
-The shared Pinvoyager Compose template defines the stack under `/opt/pinvoyager`.
-The external Docker network `web` connects the two application containers to
-shared Caddy under aliases `pinvoyager-api` and `pinvoyager-web`. PostgreSQL is
-on the stack's private default network. No Pinvoyager port is published on the
-host. Named volumes `pinvoyager_pgdata` and `pinvoyager_uploads` persist database
-state and image files across container updates.
+Use PostgreSQL on a private network and persistent storage for uploads.
 
 Create `/opt/pinvoyager/.env` with permissions 600, using
 `deploy/vm/.env.example` as the setting reference. Generate a URL-safe database
@@ -48,8 +37,6 @@ provider credentials from this file. Register callback URLs such as
 provider credentials the public site starts, but users cannot sign in. Secure
 session cookies are enabled and development login is disabled; the latter is
 also absent from the release binary.
-
-Render the production stack with the shared release tool.
 
 Caddy forwards `/api`, `/api/*`, `/auth`, `/auth/*`, `/health`, and `/ready` to
 the API without stripping their prefixes. `/auth/callback` is the frontend
@@ -71,7 +58,7 @@ database readiness, and the canonical `www` redirect. The initial test before
 deployment fails because the domain has no configured TLS site.
 
 Inspect logs with `sudo docker compose logs --tail=100 api frontend db` from
-`/opt/pinvoyager`. To roll back, merge a PR restoring the previous compatible digest in shared. Database migrations remain in place.
+`/opt/pinvoyager`. To roll back, select the previous compatible image digest. Database migrations remain in place.
 
 Back up PostgreSQL and the uploads volume together. The deployment does not
 configure scheduled backups. Never run `docker compose down -v` in production;

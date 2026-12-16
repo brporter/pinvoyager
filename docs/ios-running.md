@@ -68,7 +68,7 @@ swift format --in-place --configuration ios/.swift-format --recursive \
   ios/PinVoyagerTests ios/PinVoyagerUITests
 ```
 
-Run the same checks as `.github/workflows/checks.yml`:
+Run the same checks as `.github/workflows/verify.yml`:
 
 ```sh
 python3 -m unittest discover -s ios/Scripts -p 'test_format.py'
@@ -125,29 +125,11 @@ Reproduce the CI test selection locally:
 IOS_UI_TESTS=0 ios/Scripts/test.sh YOUR_IPHONE_UDID
 ```
 
-This mode generates coverage reports for every production Swift file, with
-`threshold_enforced: false` in the Swift summary. Its reduced coverage does not
-enforce the app-wide 95% requirement because UI journeys are deliberately absent.
-No production files are excluded. The full local suite still enforces 95%; web
-and API coverage checks are unchanged. `test_runner.py::TestRunnerTests` verifies
-that CI mode skips the UI target, avoids simulator cloning/media seeding and iPad
-discovery, and uses only newly generated coverage counters. The local CI-mode
-validation passed all 258 non-UI tests with zero skipped tests
-(`ios/TestResults/20261102-162721.xcresult`). Its measured app-wide Swift coverage
-was 8,709 / 19,672 lines (44.27%); report-only mode succeeded, while the default
-95% coverage check rejected the same profiles as expected. The new runner
-regression failed before CI-mode support and passed afterward; all 12 Python
-script tests passed.
+Both modes enforce 100% line coverage on all production Swift files.
+The CI mode omits UI automation, so unit tests must exercise each production
+line. A successful test run with uncovered code fails the coverage check.
 
-`test_coverage.py::CoverageProfilesTests.test_help_formats_the_report_only_option_without_requiring_xcode`
-invokes the real coverage command with `--help`. It first reproduced the invalid
-percent formatting in the `--report-only` help string, then passed after escaping
-`95%%` for argparse (displayed as `95%`). Python 3.15 on the hosted runner rejects
-invalid help strings while registering arguments; local Python 3.9 otherwise
-reaches this validation only when formatting help. All 13 script tests pass with
-this regression included.
-
-Run the complete suite locally, including all UI tests and the 95%
+Run the complete suite locally, including all UI tests and the 100%
 executable-line coverage check:
 
 ```sh
@@ -313,7 +295,7 @@ with Xcode's `llvm-cov` and recorded simulator counters. The installed Xcode
 omits local Swift package files from its `xccov` report despite instrumenting
 their binaries, so the script includes the app and embedded package frameworks
 explicitly. It fails if any production Swift file is missing or aggregate
-executable-line coverage is below 95%. It does not remove native adapters,
+executable-line coverage is below 100%. It does not remove native adapters,
 camera code, UI, or failure branches from measurement. See the dated results in
 [implementation status](ios-implementation.md).
 
@@ -481,14 +463,14 @@ failure, explicit public-upload consent, and stopping after the current copy whi
 keeping remaining selections recoverable. The SwiftUI screen composes this state
 with the system Photos picker and the shared `PhotoImportService`.
 
-The native job in `.github/workflows/checks.yml` checks Swift formatting and bundled
-policy drift, runs the complete Simulator suite with the 95% aggregate Swift line
+The native job in `.github/workflows/verify.yml` checks Swift formatting and bundled
+policy drift, runs the simulator unit suite with the 100% aggregate Swift line
 requirement, builds Release for Simulator, and retains `.xcresult`/coverage artifacts.
 It selects the `xcode-27` runner and Xcode 27.1 documented in the
 [GitHub runner image inventory](https://github.com/actions/runner-images/blob/main/images/macos/xcode-27-arm64-Readme.md).
 That image includes iOS 27 simulators. `ios/Scripts/test.sh::choose_device` selects
 the first available iPhone and iPad when simulator IDs are not supplied.
-Inspect the `checks / ios` job for the pushed commit to verify hosted results.
+Inspect the `ios` job for the pushed commit to verify hosted results.
 Older iOS runtime compatibility still requires separate checks.
 
 Universal links use the `applinks:pinvoyager.com` entitlement and the trusted web

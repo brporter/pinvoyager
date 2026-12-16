@@ -722,3 +722,54 @@ fn linking_conflict_offers_an_existing_account_instead_of_unlinking() {
     assert!(ALREADY_LINKED.contains("Sign in to the account that already uses this identity."));
     assert!(!ALREADY_LINKED.contains("unlink"));
 }
+
+#[sqlx::test]
+async fn native_deletion_attempt_rejects_wrong_provider_subject_and_used_attempt(
+    sql_pool: sqlx::PgPool,
+) {
+    let state = super::super::tests::test_state_with_pool(sql_pool);
+    let user = crate::db::repo::users::create(&state.pool, None, None)
+        .await
+        .expect("user");
+    let id = uuid::Uuid::now_v7();
+    sqlx::query("INSERT INTO native_auth_attempts(id,provider,mode,app_state,challenge,callback_identifier,user_id,started_at,expires_at) VALUES($1,'google','reauth_delete','state','challenge','pinvoyager',$2,now(),now()+interval '5 minutes')")
+        .bind(id).bind(user.id).execute(&state.pool).await.expect("native attempt");
+    let mut identity = VerifiedIdentity {
+        provider: ProviderKind::Apple,
+        subject: "account".into(),
+        avatar_url: None,
+    };
+    assert!(
+        native::reauth_subject(&state, id, ProviderKind::Apple)
+            .await
+            .is_err()
+    );
+    assert!(
+        native::complete_verified(&state, id, &identity)
+            .await
+            .is_err()
+    );
+    identity.provider = ProviderKind::Google;
+    assert!(
+        native::complete_verified(&state, id, &identity)
+            .await
+            .is_err()
+    );
+    sqlx::query("UPDATE native_auth_attempts SET mode='sign_in', redeemed_at=now() WHERE id=$1")
+        .bind(id)
+        .execute(&state.pool)
+        .await
+        .expect("attempt redeemed before handoff");
+    assert!(
+        native::complete_verified(&state, id, &identity)
+            .await
+            .is_err()
+    );
+    let pending: bool =
+        sqlx::query_scalar("SELECT handoff_hash IS NULL FROM native_auth_attempts WHERE id=$1")
+            .bind(id)
+            .fetch_one(&state.pool)
+            .await
+            .expect("handoff");
+    assert!(pending);
+}

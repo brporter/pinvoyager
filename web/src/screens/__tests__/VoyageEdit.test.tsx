@@ -606,7 +606,9 @@ it("keeps unsaved edits on a revision conflict and requires an explicit reload",
     requestId: "conflict-id",
   });
   const mutate = vi.fn();
-  vi.mocked(useVoyage).mockReturnValue(queryResult({ data: voyage({ revision: "17" }) }));
+  const saved = voyage({ title: "Saved version", revision: "17" });
+  const refetch = vi.fn().mockResolvedValueOnce({}).mockResolvedValueOnce({ data: saved });
+  vi.mocked(useVoyage).mockReturnValue(queryResult({ data: saved, refetch }));
   vi.mocked(useUpdateVoyage).mockReturnValue(mutationResult({ error: failure, mutate }));
   vi.mocked(useDeleteVoyage).mockReturnValue(
     mutationResult({}) as unknown as ReturnType<typeof useDeleteVoyage>,
@@ -627,4 +629,12 @@ it("keeps unsaved edits on a revision conflict and requires an explicit reload",
     screen.getByRole("button", { name: "Reload current version and discard these edits" }),
   ).toBeVisible();
   expect(useUpdateVoyage).toHaveBeenLastCalledWith("v1", "17");
+  const reload = screen.getByRole("button", {
+    name: "Reload current version and discard these edits",
+  });
+  await user.click(reload);
+  expect(screen.getByRole("textbox", { name: /Title/ })).toHaveValue("Unsaved local work");
+  await user.click(reload);
+  expect(await screen.findByDisplayValue("Saved version")).toBeVisible();
+  expect(mutate).not.toHaveBeenCalled();
 });

@@ -141,3 +141,10 @@ async fn metrics_use_the_exact_binary_http_path(pool: PgPool) {
     shutdown_metrics(None).await;
     service.abort();
 }
+
+#[tokio::test]
+async fn metrics_shutdown_tolerates_a_provider_that_already_stopped() {
+    let provider = SdkMeterProvider::default();
+    provider.shutdown().expect("initial shutdown");
+    shutdown_metrics(Some(provider)).await;
+}

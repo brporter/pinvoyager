@@ -60,7 +60,21 @@
 
 ## Feature delivery requirements
 
-- Maintain **95% code coverage** for both frontend and backend using stable toolchains. Frontend coverage must be 95% for statements, lines, functions, and branches across production code. Backend coverage must be 95% for lines, functions, and regions. Rust branch percentages require nightly instrumentation and are not part of the measured threshold; instead, write tests for both outcomes of each meaningful conditional. Do not exclude code from coverage just to satisfy thresholds; document any technically unavoidable instrumentation exclusion in `docs/` and report it.
+- Maintain **100% line coverage** for all production code. Keep the 95% minimum for frontend statements, functions and branches and for backend functions and regions. Rust branch percentages require nightly instrumentation and are not part of the measured threshold; instead, write tests for both outcomes of each meaningful conditional. Do not exclude code from coverage just to satisfy thresholds; document any technically unavoidable instrumentation exclusion in `docs/` and report it.
 - Start every feature by implementing its tests. Run those tests before writing the feature implementation and verify that they fail for the expected missing behavior. Then implement the feature and rerun the tests to verify they pass. Include the red and green results in the handoff.
 - Fully document every feature in the appropriate files under `docs/`. Cover its behavior, relevant decisions or constraints, and how it fits the system. Include code references using repository paths and symbol names so readers can find the implementation and tests. Update existing documentation when it already covers the feature; add a document when needed.
 - Do not mark a feature complete unless its tests pass, both frontend and backend remain at the required coverage, and its documentation is complete. Report coverage commands and results, or identify the specific tooling or environment blocker when coverage could not be measured.
+
+## Pull requests and publication
+
+Start from current main on a feature branch. Every change requires a PR.
+Use the requesting human’s name and GitHub account in the body, for example
+`Responsible: Bryan Porter (@brporter)`. Keep signatures, trailers, titles
+and descriptions human. Do not credit or mention coding assistants.
+
+PRs must build the container, pass all unit tests and cover 100% of executable
+production lines. Add tests for missed paths. Never lower a threshold or
+exclude handwritten code to make CI pass. Wait for **Verify** before merging.
+Closing an unmerged PR does not publish anything.
+
+After a verified PR merges into main, CI publishes `ghcr.io/brporter/pinvoyager-api` and `ghcr.io/brporter/pinvoyager-web` with the merge SHA and `latest` tags. Use the digest in the workflow summary for a reproducible release.

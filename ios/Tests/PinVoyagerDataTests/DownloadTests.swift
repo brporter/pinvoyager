@@ -29,6 +29,8 @@ func downloadManifest(
         "position": 1,
         "width": 2,
         "height": 2,
+        "latitude": 42.25,
+        "longitude": -86.25,
         "variants": ["thumb", "display", "full"].map { kind in
           [
             "kind": kind,
@@ -85,6 +87,7 @@ func ownerDownloadCommitsOnlyVerifiedFilesAndReopensOffline() async throws {
   let saved = try await reopened.read(accountId: account)
   let local = try #require(saved.photos.first)
   #expect(local.source == nil)
+  #expect(local.coordinate == Coordinate(latitude: 42.25, longitude: -86.25))
   #expect(local.offlineCopy?.variants["full"] == nil)
   #expect(local.offlineCopy?.revision == "3")
   #expect(
