@@ -70,27 +70,31 @@ struct VoyageMapView: View {
   }
 
   private func focusSelection() {
-    guard let pin = pins.first(where: { $0.id == selectedPhotoId }) else { return }
-    position = .region(
-      MKCoordinateRegion(
-        center: pin.coordinate.mapCoordinate,
-        span: MKCoordinateSpan(latitudeDelta: 0.05, longitudeDelta: 0.05)
-      )
-    )
+    if let region = selectedRegion { position = .region(region) }
   }
 
   private func fit() {
-    guard let bounds = MapGeometry.bounds(pins.map(\.coordinate)) else { return }
+    if let region = fittedRegion { position = .region(region) }
+  }
+
+  var selectedRegion: MKCoordinateRegion? {
+    guard let pin = pins.first(where: { $0.id == selectedPhotoId }) else { return nil }
+    return MKCoordinateRegion(
+      center: pin.coordinate.mapCoordinate,
+      span: MKCoordinateSpan(latitudeDelta: 0.05, longitudeDelta: 0.05)
+    )
+  }
+
+  var fittedRegion: MKCoordinateRegion? {
+    guard let bounds = MapGeometry.bounds(pins.map(\.coordinate)) else { return nil }
     let half = pins.compactMap(\.coordinate.precisionM).max() ?? 0
     let minimumLatitudeSpan = max(0.01, 4 * sqrt(2) * half / 111_320)
     let minimumLongitudeSpan = minimumLatitudeSpan / max(0.087, cos(bounds.latitude * .pi / 180))
-    position = .region(
-      MKCoordinateRegion(
-        center: CLLocationCoordinate2D(latitude: bounds.latitude, longitude: bounds.longitude),
-        span: MKCoordinateSpan(
-          latitudeDelta: min(170, max(minimumLatitudeSpan, bounds.latitudeSpan * 1.3)),
-          longitudeDelta: min(360, max(minimumLongitudeSpan, bounds.longitudeSpan * 1.3))
-        )
+    return MKCoordinateRegion(
+      center: CLLocationCoordinate2D(latitude: bounds.latitude, longitude: bounds.longitude),
+      span: MKCoordinateSpan(
+        latitudeDelta: min(170, max(minimumLatitudeSpan, bounds.latitudeSpan * 1.3)),
+        longitudeDelta: min(360, max(minimumLongitudeSpan, bounds.longitudeSpan * 1.3))
       )
     )
   }

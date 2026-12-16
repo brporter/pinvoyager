@@ -115,36 +115,12 @@ struct DiscoveryMapView: View {
   var active = true
 
   @State
-  private var position = MapCameraPosition.region(
-    MKCoordinateRegion(
-      center: CLLocationCoordinate2D(latitude: 25, longitude: 0),
-      span: MKCoordinateSpan(latitudeDelta: 100, longitudeDelta: 180)
-    )
-  )
+  private var map: DiscoveryMapPresentation
 
-  @State
-  private var region = MKCoordinateRegion(
-    center: CLLocationCoordinate2D(latitude: 25, longitude: 0),
-    span: MKCoordinateSpan(latitudeDelta: 100, longitudeDelta: 180)
-  )
-
-  @State
-  private var loadedAccess: PublicAccess?
-
-  @State
-  private var clusters: [DiscoveryCluster] = []
-
-  @State
-  private var truncated = false
-
-  @State
-  private var error: String?
-
-  @State
-  private var selectedCluster: DiscoveryCluster?
-
-  @State
-  private var requestKey = "initial"
+  init(active: Bool = true, presentation: DiscoveryMapPresentation = DiscoveryMapPresentation()) {
+    self.active = active
+    _map = State(initialValue: presentation)
+  }
 
   var body: some View {
     GeometryReader { geometry in
@@ -158,14 +134,14 @@ struct DiscoveryMapView: View {
         } else if model.offline {
           ContentUnavailableView("Map unavailable offline", systemImage: "wifi.slash")
         } else {
-          Map(position: $position, interactionModes: [.pan, .zoom]) {
-            ForEach(loadedAccess == model.publicAccess ? clusters : []) { cluster in
+          Map(position: $map.position, interactionModes: [.pan, .zoom]) {
+            ForEach(map.loadedAccess == model.publicAccess ? map.clusters : []) { cluster in
               Annotation(
                 "\(cluster.count) photographs",
                 coordinate: cluster.coordinate.mapCoordinate
               ) {
                 Button {
-                  activate(cluster, width: geometry.size.width)
+                  map.activate(cluster, width: geometry.size.width, router: router)
                 } label: {
                   Label("\(cluster.count)", systemImage: "mappin.circle.fill").padding(8)
                     .background(Design.pin, in: Capsule()).foregroundStyle(.white)
@@ -179,46 +155,86 @@ struct DiscoveryMapView: View {
             MapScaleView()
           }
           .onMapCameraChange(frequency: .onEnd) { context in
-            region = context.region
-            requestKey =
-              "\(context.region.center.latitude),\(context.region.center.longitude),\(context.region.span.longitudeDelta)"
+            map.cameraChanged(context.region)
           }
-          if truncated { Text("Zoom in to see more photographs").font(.footnote).padding(8) }
-          if let error { ErrorNotice(message: error) { requestKey = UUID().uuidString } }
-          List(visibleVoyages) { voyage in
+          if map.truncated { Text("Zoom in to see more photographs").font(.footnote).padding(8) }
+          if let error = map.error {
+            ErrorNotice(message: error) { map.requestKey = UUID().uuidString }
+          }
+          List(map.visibleVoyages(for: model.publicAccess)) { voyage in
             NavigationLink(voyage.title, value: SceneDestination.voyage(voyage.id))
           }
           .frame(maxHeight: 180).accessibilityLabel("Visible voyages")
         }
       }
-      .task(id: DiscoveryRequest(region: requestKey, access: model.publicAccess, active: active)) {
-        selectedCluster = nil
+      .task(
+        id: DiscoveryRequest(region: map.requestKey, access: model.publicAccess, active: active)
+      ) {
+        map.selectedCluster = nil
         guard active else { return }
-        await query(width: geometry.size.width)
+        await map.query(model: model, width: geometry.size.width)
       }
     }
-    .sheet(item: $selectedCluster) { cluster in
+    .sheet(item: $map.selectedCluster) { cluster in
       NavigationStack {
         List(cluster.voyages) { voyage in
           Button(voyage.title) {
-            selectedCluster = nil
-            router.discoverPath.append(.voyage(voyage.id))
+            map.open(voyage, router: router)
           }.accessibilityIdentifier("discovery.cluster-voyage.\(voyage.id)")
         }
         .navigationTitle("Voyages at this location").toolbar {
-          Button("Close") { selectedCluster = nil }
+          Button("Close") { map.selectedCluster = nil }
         }
       }.presentationDetents([.medium, .large])
     }
   }
+}
 
-  private var visibleVoyages: [ClusterVoyage] {
-    guard loadedAccess == model.publicAccess else { return [] }
+@MainActor
+@Observable
+final class DiscoveryMapPresentation {
+  var position = MapCameraPosition.region(
+    MKCoordinateRegion(
+      center: CLLocationCoordinate2D(latitude: 25, longitude: 0),
+      span: MKCoordinateSpan(latitudeDelta: 100, longitudeDelta: 180)
+    )
+  )
+
+  var region = MKCoordinateRegion(
+    center: CLLocationCoordinate2D(latitude: 25, longitude: 0),
+    span: MKCoordinateSpan(latitudeDelta: 100, longitudeDelta: 180)
+  )
+
+  var loadedAccess: PublicAccess?
+
+  var clusters: [DiscoveryCluster] = []
+
+  var truncated = false
+
+  var error: String?
+
+  var selectedCluster: DiscoveryCluster?
+
+  var requestKey = "initial"
+
+  func cameraChanged(_ region: MKCoordinateRegion) {
+    self.region = region
+    requestKey =
+      "\(region.center.latitude),\(region.center.longitude),\(region.span.longitudeDelta)"
+  }
+
+  func open(_ voyage: ClusterVoyage, router: SceneRouter) {
+    selectedCluster = nil
+    router.discoverPath.append(.voyage(voyage.id))
+  }
+
+  func visibleVoyages(for access: PublicAccess) -> [ClusterVoyage] {
+    guard loadedAccess == access else { return [] }
     var seen: Set<UUID> = []
     return clusters.flatMap(\.voyages).filter { seen.insert($0.id).inserted }
   }
 
-  private func query(width: Double) async {
+  func query(model: AppModel, width: Double) async {
     let access = model.publicAccess
     guard !model.offline, !access.pendingBlocks else {
       clusters = []
@@ -260,7 +276,7 @@ struct DiscoveryMapView: View {
     }
   }
 
-  private func activate(_ cluster: DiscoveryCluster, width: Double) {
+  func activate(_ cluster: DiscoveryCluster, width: Double, router: SceneRouter) {
     if cluster.count == 1 {
       router.discoverPath.append(.voyage(cluster.voyageId))
     } else if MapGeometry.discoveryZoom(

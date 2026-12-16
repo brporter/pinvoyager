@@ -17,48 +17,27 @@ struct RemoteVoyageView: View {
 
   let id: UUID
 
-  init(id: UUID, initial: (voyage: RemoteVoyage, access: PublicAccess)? = nil) {
+  @State
+  private var content: RemoteVoyagePresentation
+
+  init(
+    id: UUID,
+    initial: (voyage: RemoteVoyage, access: PublicAccess)? = nil,
+    presentation: RemoteVoyagePresentation = RemoteVoyagePresentation()
+  ) {
     self.id = id
     if let initial, initial.voyage.id == id {
-      _voyage = State(initialValue: initial.voyage)
-      _loadedAccess = State(initialValue: initial.access)
+      presentation.voyage = initial.voyage
+      presentation.loadedAccess = initial.access
     }
+    _content = State(initialValue: presentation)
   }
-
-  @State
-  private var voyage: RemoteVoyage?
-
-  @State
-  private var loadedAccess: PublicAccess?
-
-  @State
-  private var error: String?
-
-  @State
-  private var mode = "Photos"
-
-  @State
-  private var gallery: GallerySelection?
-
-  @State
-  private var reporting = false
-
-  @State
-  private var reportingPhoto: UUID?
-
-  @State
-  private var reportAfterGallery = false
-
-  @State
-  private var selectedMapPhoto: UUID?
-
-  @State
-  private var galleryAnchor: UUID?
 
   @AccessibilityFocusState
   private var focusedPhoto: UUID?
 
   var body: some View {
+    let voyage = content.voyage
     Group {
       if model.offline {
         ContentUnavailableView(
@@ -68,11 +47,11 @@ struct RemoteVoyageView: View {
             "Public voyages require current authorization. Your saved owner work is in My Voyages."
           )
         )
-      } else if let voyage, loadedAccess == model.publicAccess,
+      } else if let voyage, content.loadedAccess == model.publicAccess,
         model.workspace?.blockedAccounts.contains(voyage.ownerId) == true
       {
         ContentUnavailableView("Traveler blocked", systemImage: "person.crop.circle.badge.xmark")
-      } else if let voyage, loadedAccess == model.publicAccess {
+      } else if let voyage, content.loadedAccess == model.publicAccess {
         ScrollView {
           VStack(alignment: .leading, spacing: 16) {
             VoyageHeading(title: voyage.title, description: voyage.description)
@@ -83,24 +62,18 @@ struct RemoteVoyageView: View {
             Text("\(voyage.photoCount) photos · \(voyage.placeCount) places").font(.subheadline)
               .foregroundStyle(.secondary)
             VisibilityLabel(published: voyage.published)
-            Picker("Voyage view", selection: $mode) {
+            Picker("Voyage view", selection: $content.mode) {
               Text("Map").tag("Map")
               Text("Photos").tag("Photos")
             }.pickerStyle(.segmented)
-            if mode == "Map" {
+            if content.mode == "Map" {
               VoyageMapView(
                 pins: voyage.photos.compactMap { photo in
                   photo.coordinate.map { MapPhotoPin(id: photo.id, coordinate: $0) }
                 },
-                selectedPhotoId: selectedMapPhoto
+                selectedPhotoId: content.selectedMapPhoto
               ) { members in
-                let photos = voyage.photos.filter { members.contains($0.id) }
-                galleryAnchor = photos.first?.id
-                gallery = GallerySelection(
-                  photos: photos,
-                  selectedId: photos.first?.id,
-                  members: Set(members)
-                )
+                content.openCluster(Set(members), in: voyage)
               }
               Text("\(voyage.unplacedCount) without location").font(.subheadline)
             }
@@ -111,8 +84,7 @@ struct RemoteVoyageView: View {
             ) {
               ForEach(voyage.photos) { photo in
                 Button {
-                  galleryAnchor = photo.id
-                  gallery = GallerySelection(photos: voyage.photos, selectedId: photo.id)
+                  content.open(photo.id, in: voyage)
                 } label: {
                   VStack {
                     if photo.variantStatus == .ready {
@@ -140,7 +112,7 @@ struct RemoteVoyageView: View {
             if voyage.photos.isEmpty { ContentUnavailableView("No photos", systemImage: "photo") }
           }.padding()
         }
-        .refreshable { await load() }
+        .refreshable { await content.load(id: id, model: model) }
         .toolbar {
           if voyage.published {
             ShareLink(
@@ -155,71 +127,127 @@ struct RemoteVoyageView: View {
             )
             if voyage.ownerId != model.activeAccountId {
               Button("Report voyage") {
-                reportingPhoto = nil
-                reporting = true
+                content.reportVoyage()
               }
-              Button("Block traveler", role: .destructive) { block(voyage.ownerId) }
+              Button("Block traveler", role: .destructive) {
+                Task { await model.blockTraveler(voyage.ownerId, router: router) }
+              }
             }
           }
         }
-      } else if let error {
-        ErrorNotice(message: error) { Task { await load() } }
+      } else if let error = content.error {
+        ErrorNotice(message: error) { Task { await content.load(id: id, model: model) } }
       } else {
         ProgressView("Loading voyage")
       }
     }
-    .navigationTitle(loadedAccess == model.publicAccess ? voyage?.title ?? "Voyage" : "Voyage")
+    .navigationTitle(
+      content.loadedAccess == model.publicAccess ? voyage?.title ?? "Voyage" : "Voyage"
+    )
     .navigationBarTitleDisplayMode(.inline)
     .task(id: RemoteRefreshRequest(access: model.publicAccess, active: phase == .active)) {
-      voyage = nil
-      gallery = nil
-      error = nil
+      content.invalidate()
       guard phase == .active else { return }
       try? await ForegroundPolling.observe { () -> [String]? in
         guard !model.offline, phase == .active else { return nil }
-        await load()
-        guard let photos = voyage?.photos, photos.contains(where: { $0.variantStatus == .pending })
+        await content.load(id: id, model: model)
+        guard let photos = content.voyage?.photos,
+          photos.contains(where: { $0.variantStatus == .pending })
         else { return nil }
         return photos.map { "\($0.id):\($0.variantStatus.rawValue)" }
       }
     }
     .fullScreenCover(
-      item: $gallery,
-      onDismiss: galleryDismissed
+      item: $content.gallery,
+      onDismiss: { focusedPhoto = content.galleryDismissed() }
     ) { selection in
       let report: ((UUID) -> Void)? =
         voyage?.ownerId != model.activeAccountId
         ? { id in
-          reportingPhoto = id
-          reportAfterGallery = true
+          content.reportPhoto(id)
         } : nil
       RemoteGallery(
         selection: selection,
         showOnMap: { id in
-          mode = "Map"
-          selectedMapPhoto = id
+          content.showOnMap(id)
         },
         report: report
       )
     }
-    .sheet(isPresented: $reporting, onDismiss: router.sheetDismissed) {
+    .sheet(isPresented: $content.reporting, onDismiss: router.sheetDismissed) {
       ReportView(
-        target: reportingPhoto.map { "photo:\($0)" } ?? "voyage:\(id)",
-        subject: reportingPhoto == nil
+        target: content.reportingPhoto.map { "photo:\($0)" } ?? "voyage:\(id)",
+        subject: content.reportingPhoto == nil
           ? voyage?.title : "Photograph in \(voyage?.title ?? "this voyage")"
       )
     }
   }
+}
 
-  private func galleryDismissed() {
-    focusedPhoto = galleryAnchor
+@MainActor
+@Observable
+final class RemoteVoyagePresentation {
+  var voyage: RemoteVoyage?
+
+  var loadedAccess: PublicAccess?
+
+  var error: String?
+
+  var mode = "Photos"
+
+  var gallery: GallerySelection?
+
+  var reporting = false
+
+  var reportingPhoto: UUID?
+
+  var reportAfterGallery = false
+
+  var selectedMapPhoto: UUID?
+
+  var galleryAnchor: UUID?
+
+  func invalidate() {
+    voyage = nil
+    gallery = nil
+    error = nil
+  }
+
+  func openCluster(_ members: Set<UUID>, in voyage: RemoteVoyage) {
+    let photos = voyage.photos.filter { members.contains($0.id) }
+    galleryAnchor = photos.first?.id
+    gallery = GallerySelection(photos: photos, selectedId: photos.first?.id, members: members)
+  }
+
+  func open(_ id: UUID, in voyage: RemoteVoyage) {
+    galleryAnchor = id
+    gallery = GallerySelection(photos: voyage.photos, selectedId: id)
+  }
+
+  func reportVoyage() {
+    reportingPhoto = nil
+    reporting = true
+  }
+
+  func reportPhoto(_ id: UUID) {
+    reportingPhoto = id
+    reportAfterGallery = true
+  }
+
+  func showOnMap(_ id: UUID) {
+    mode = "Map"
+    selectedMapPhoto = id
+  }
+
+  func galleryDismissed() -> UUID? {
     if reportAfterGallery {
       reportAfterGallery = false
       reporting = true
     }
+    return galleryAnchor
   }
 
-  private func load() async {
+  func load(id: UUID, model: AppModel) async {
     let access = model.publicAccess
     guard !access.offline else { return }
     do {
@@ -246,16 +274,16 @@ struct RemoteVoyageView: View {
       self.error = error.localizedDescription
     }
   }
+}
 
-  private func block(_ userId: UUID) {
-    guard let accountId = model.activeAccountId else {
+extension AppModel {
+  func blockTraveler(_ userId: UUID, router: SceneRouter) async {
+    guard let accountId = activeAccountId else {
       router.showingSignIn = true
       return
     }
-    Task {
-      await model.perform {
-        try await model.repository.setBlocked(accountId: accountId, userId: userId, blocked: true)
-      }
+    await perform {
+      try await repository.setBlocked(accountId: accountId, userId: userId, blocked: true)
     }
   }
 }
@@ -336,19 +364,7 @@ struct ProfileView: View {
           Menu("More", systemImage: "ellipsis") {
             Button("Report traveler") { reporting = true }
             Button("Block traveler", role: .destructive) {
-              guard let account = model.activeAccountId else {
-                router.showingSignIn = true
-                return
-              }
-              Task {
-                await model.perform {
-                  try await model.repository.setBlocked(
-                    accountId: account,
-                    userId: profile.user.id,
-                    blocked: true
-                  )
-                }
-              }
+              Task { await model.blockTraveler(profile.user.id, router: router) }
             }
           }
         }
@@ -412,16 +428,7 @@ struct RemoteGallery: View {
       }
     } information: { id in
       if let photo = selection.photos.first(where: { $0.id == id }) {
-        LabeledContent("Dimensions", value: "\(photo.width) × \(photo.height)")
-        if let date = photo.capturedAt { LabeledContent("Captured", value: date) }
-        if let coordinate = photo.coordinate {
-          LabeledContent(
-            coordinate.precisionM == nil ? "Exact location" : "Approximate location",
-            value: "\(coordinate.latitude.formatted()), \(coordinate.longitude.formatted())"
-          )
-        } else {
-          Text("No recorded location")
-        }
+        RemotePhotoInformation(photo: photo)
       }
     } showOnMap: {
       showOnMap?($0)
@@ -429,6 +436,23 @@ struct RemoteGallery: View {
       selection.photos.first { $0.id == id }?.coordinate != nil
     }
     .onChange(of: model.publicAccess) { dismiss() }
+  }
+}
+
+struct RemotePhotoInformation: View {
+  let photo: RemotePhoto
+
+  var body: some View {
+    LabeledContent("Dimensions", value: "\(photo.width) × \(photo.height)")
+    if let date = photo.capturedAt { LabeledContent("Captured", value: date) }
+    if let coordinate = photo.coordinate {
+      LabeledContent(
+        coordinate.precisionM == nil ? "Exact location" : "Approximate location",
+        value: "\(coordinate.latitude.formatted()), \(coordinate.longitude.formatted())"
+      )
+    } else {
+      Text("No recorded location")
+    }
   }
 }
 

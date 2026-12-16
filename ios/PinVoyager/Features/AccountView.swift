@@ -14,42 +14,31 @@ struct AccountView: View {
   private var signOut = false
 
   @State
-  private var signingOut = false
+  private var departure: SignOutPresentation
 
-  @State
-  private var publishedBeforeSignOut: Set<UUID> = []
-
-  private var armedPublicationIds: Set<UUID> {
-    guard let state = model.workspace else { return [] }
-    return Set(state.publicationIntents.filter { state.publicationMayProceed($0) }.map(\.id))
-  }
-
-  private func beginSignOut(_ action: @escaping @MainActor () async -> Void) {
-    guard !signingOut else { return }
-    signingOut = true
-    Task {
-      defer { signingOut = false }
-      await action()
-    }
+  init(departure: SignOutPresentation = SignOutPresentation()) {
+    _departure = State(initialValue: departure)
   }
 
   var body: some View {
     Form {
       if let account = model.workspace?.account, account.access == .unlocked {
-        if !publishedBeforeSignOut.isEmpty {
+        if !departure.publishedBeforeSignOut.isEmpty {
           Section("Publication completed before cancellation") {
             Text("The voyage is public. Choose whether to make it private before signing out.")
             Button("Unpublish now and sign out") {
-              beginSignOut {
-                _ = await model.unpublishAndSignOut(voyageIds: publishedBeforeSignOut)
-              }
-            }.disabled(signingOut || model.offline)
-            Button("Leave voyage public and sign out") { beginSignOut { await model.signOut() } }
-              .disabled(signingOut)
-            Button("Keep account open") { publishedBeforeSignOut = [] }.disabled(signingOut)
+              departure.start(.unpublish, model: model)
+            }.disabled(departure.signingOut || model.offline)
+            Button("Leave voyage public and sign out") {
+              departure.start(.keepDrafts, model: model)
+            }
+            .disabled(departure.signingOut)
+            Button("Keep account open") { departure.publishedBeforeSignOut = [] }.disabled(
+              departure.signingOut
+            )
           }
         }
-        if signingOut { ProgressView("Confirming sign out") }
+        if departure.signingOut { ProgressView("Confirming sign out") }
         Section {
           Image("BrandIcon").resizable().scaledToFit().frame(width: 64, height: 64)
             .accessibilityHidden(true)
@@ -69,7 +58,7 @@ struct AccountView: View {
           if account.profile.isSiteAdmin == true {
             Link("Administration website", destination: model.webOrigin.url(path: ["admin"]))
           }
-          Button("Sign out", role: .destructive) { signOut = true }.disabled(signingOut)
+          Button("Sign out", role: .destructive) { signOut = true }.disabled(departure.signingOut)
           NavigationLink("Delete account", value: SceneDestination.deletion).disabled(
             model.offline
           )
@@ -107,29 +96,24 @@ struct AccountView: View {
       isPresented: $signOut,
       titleVisibility: .visible
     ) {
-      if !armedPublicationIds.isEmpty {
+      if !departure.armedPublicationIds(in: model.workspace).isEmpty {
         if !model.offline {
           Button("Cancel publication and sign out") {
-            let ids = armedPublicationIds
-            beginSignOut {
-              if case .published(let voyages) = await model.cancelPublicationAndSignOut(
-                intentIds: ids
-              ) {
-                publishedBeforeSignOut = voyages
-              }
-            }
+            departure.start(.cancelPublication, model: model)
           }.disabled(!model.nativeSupported)
         }
         Button("Leave publication scheduled and sign out") {
-          beginSignOut { await model.signOut() }
+          departure.start(.keepDrafts, model: model)
         }
         Button("Delete local drafts and leave publication scheduled", role: .destructive) {
-          beginSignOut { await model.signOut(purge: true) }
+          departure.start(.deleteDrafts, model: model)
         }
       } else {
-        Button("Keep drafts on this device and sign out") { beginSignOut { await model.signOut() } }
+        Button("Keep drafts on this device and sign out") {
+          departure.start(.keepDrafts, model: model)
+        }
         Button("Delete local drafts and sign out", role: .destructive) {
-          beginSignOut { await model.signOut(purge: true) }
+          departure.start(.deleteDrafts, model: model)
         }
       }
       Button("Cancel", role: .cancel) {}
@@ -138,7 +122,44 @@ struct AccountView: View {
         "Kept drafts remain locked until this account signs in again. A server-accepted publication may still finish. Offline sign-out cannot revoke the server session until you reconnect."
       )
     }
-    .onChange(of: model.activeAccountId) { _, _ in publishedBeforeSignOut = [] }
+    .onChange(of: model.activeAccountId) { _, _ in departure.publishedBeforeSignOut = [] }
+  }
+}
+
+@MainActor
+@Observable
+final class SignOutPresentation {
+  enum Choice {
+    case keepDrafts, deleteDrafts, cancelPublication, unpublish
+  }
+
+  private(set) var signingOut = false
+  var publishedBeforeSignOut: Set<UUID> = []
+
+  func armedPublicationIds(in state: Workspace?) -> Set<UUID> {
+    guard let state else { return [] }
+    return Set(state.publicationIntents.filter { state.publicationMayProceed($0) }.map(\.id))
+  }
+
+  @discardableResult
+  func start(_ choice: Choice, model: AppModel) -> Task<Void, Never>? {
+    guard !signingOut, let account = model.activeAccountId else { return nil }
+    let ids = armedPublicationIds(in: model.workspace)
+    signingOut = true
+    return Task {
+      defer { signingOut = false }
+      guard model.activeAccountId == account else { return }
+      switch choice {
+      case .keepDrafts: await model.signOut()
+      case .deleteDrafts: await model.signOut(purge: true)
+      case .cancelPublication:
+        if case .published(let voyages) = await model.cancelPublicationAndSignOut(intentIds: ids) {
+          publishedBeforeSignOut = voyages
+        }
+      case .unpublish:
+        _ = await model.unpublishAndSignOut(voyageIds: publishedBeforeSignOut)
+      }
+    }
   }
 }
 
@@ -212,29 +233,60 @@ struct SignInView: View {
   }
 
   private func signIn(_ provider: String) {
-    let presentation =
-      self.presentation
+    let attempt = AccountAuthentication(model: model, window: window, presentation: presentation)
+    presentation = attempt.presentation
+    Task {
+      if await attempt.signIn(provider: provider, linking: linking) { dismiss() }
+    }
+  }
+}
+
+@MainActor
+struct AccountAuthentication {
+  private let model: AppModel
+  private let account: UUID?
+  private let generation: Int?
+  let presentation: AuthenticationPresentation
+
+  init(model: AppModel, window: WindowContext, presentation: AuthenticationPresentation?) {
+    self.model = model
+    account = model.activeAccountId
+    generation = model.workspace?.account.generation
+    self.presentation =
+      presentation
       ?? AuthenticationPresentation(
         authentication: model.authentication,
         browser: BrowserAuthentication(anchor: { window.anchor() }),
         apple: SystemAppleAuthorization(anchor: { window.anchor() })
       )
-    self.presentation = presentation
-    let account = model.activeAccountId
-    let generation = model.workspace?.account.generation
-    Task {
-      if await presentation.signIn(
-        provider: provider,
-        linkingAccountId: linking ? account : nil,
-        ephemeral: false,
-        accept: { session in
-          guard model.activeAccountId == account, model.workspace?.account.generation == generation
-          else { throw AuthenticationError.canceled }
-          try await model.acceptSession(session)
-        }
-      ) {
-        dismiss()
-      }
+  }
+
+  private func checkSession() throws {
+    guard model.activeAccountId == account, model.workspace?.account.generation == generation
+    else { throw AuthenticationError.canceled }
+  }
+
+  func signIn(provider: String, linking: Bool) async -> Bool {
+    await presentation.signIn(
+      provider: provider,
+      linkingAccountId: linking ? account : nil,
+      ephemeral: false
+    ) { session in
+      try checkSession()
+      try await model.acceptSession(session)
+    }
+  }
+
+  func verifyDeletion(provider: String, deletion: DeletionPreparation) async {
+    guard let account else { return }
+    deletion.error = nil
+    _ = await presentation.reauthenticate(provider: provider, accountId: account) { proof in
+      try checkSession()
+      deletion.record = try await model.accountDeletion.prepare(
+        accountId: account,
+        proofToken: proof.proofToken
+      )
+      await model.reloadDeletionRecovery()
     }
   }
 }
@@ -362,7 +414,11 @@ struct DeleteAccountView: View {
   private var presentation: AuthenticationPresentation?
 
   @State
-  private var deletion = DeletionPreparation()
+  private var deletion: DeletionPreparation
+
+  init(deletion: DeletionPreparation = DeletionPreparation()) {
+    _deletion = State(initialValue: deletion)
+  }
 
   private var busy: Bool { deletion.performing || presentation?.busy == true }
 
@@ -425,11 +481,7 @@ struct DeleteAccountView: View {
         titleVisibility: .visible
       ) {
         Button("Delete my account", role: .destructive) {
-          deletion.performing = true
-          Task {
-            await model.confirmAccountDeletion()
-            deletion.performing = false
-          }
+          Task { await deletion.confirm(model: model) }
         }
       } message: {
         Text("Your public voyages will be removed and all sessions revoked. This cannot be undone.")
@@ -443,28 +495,10 @@ struct DeleteAccountView: View {
   }
 
   private func authenticate(_ provider: String) {
-    guard let account = model.activeAccountId else { return }
-    let presentation =
-      self.presentation
-      ?? AuthenticationPresentation(
-        authentication: model.authentication,
-        browser: BrowserAuthentication(anchor: { window.anchor() }),
-        apple: SystemAppleAuthorization(anchor: { window.anchor() })
-      )
-    self.presentation = presentation
-    deletion.error = nil
-    let generation = model.workspace?.account.generation
-    Task {
-      _ = await presentation.reauthenticate(provider: provider, accountId: account) { proof in
-        guard model.activeAccountId == account, model.workspace?.account.generation == generation
-        else { throw AuthenticationError.canceled }
-        deletion.record = try await model.accountDeletion.prepare(
-          accountId: account,
-          proofToken: proof.proofToken
-        )
-        await model.reloadDeletionRecovery()
-      }
-    }
+    guard model.activeAccountId != nil else { return }
+    let attempt = AccountAuthentication(model: model, window: window, presentation: presentation)
+    presentation = attempt.presentation
+    Task { await attempt.verifyDeletion(provider: provider, deletion: deletion) }
   }
 }
 
@@ -483,12 +517,7 @@ struct DeletionRecoveryView: View {
           }.disabled(model.offline)
           if [.complete, .expired].contains(record.status) {
             Button("Remove this status record", role: .destructive) {
-              Task {
-                do {
-                  try await model.accountDeletion.recovery.remove(accountId: record.accountId)
-                  await model.reloadDeletionRecovery()
-                } catch { model.error = error.localizedDescription }
-              }
+              Task { await model.removeDeletionStatus(record) }
             }
           }
         }
@@ -515,6 +544,14 @@ extension AccountDeletionStatus {
 }
 
 extension AppModel {
+  func removeDeletionStatus(_ record: PendingAccountDeletion) async {
+    guard [.complete, .expired].contains(record.status) else { return }
+    do {
+      try await accountDeletion.recovery.remove(accountId: record.accountId)
+      await reloadDeletionRecovery()
+    } catch { self.error = error.localizedDescription }
+  }
+
   func unblockTraveler(_ id: UUID, accountId: UUID) async {
     await perform {
       try await repository.setBlocked(accountId: accountId, userId: id, blocked: false)
@@ -532,6 +569,13 @@ final class DeletionPreparation {
 
   static func providers(_ linked: [String]) -> [String] {
     linked.contains("apple") ? ["apple"] : linked
+  }
+
+  func confirm(model: AppModel) async {
+    guard !performing else { return }
+    performing = true
+    defer { performing = false }
+    await model.confirmAccountDeletion()
   }
 
   func load(model: AppModel) async {

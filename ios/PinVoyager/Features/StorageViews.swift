@@ -7,35 +7,17 @@ struct StorageSettingsSections: View {
   private var model
 
   @State
-  private var usage = StorageBreakdown()
-
-  @State
-  private var confirmCleanup = false
-
-  @State
-  private var changePreference = false
-
-  private var keepOriginals: Bool { (model.workspace?.policy ?? model.guestPolicy).keepOriginals }
+  private var storage = StorageSettingsPresentation()
 
   var body: some View {
     Section("Storage") {
-      LabeledContent("Unsynced photos", value: size(usage.unsyncedPhotos))
-      LabeledContent("Kept originals", value: size(usage.keptOriginals))
-      LabeledContent("Offline voyages", value: size(usage.offlineVoyages))
-      LabeledContent("Temporary image cache", value: size(usage.temporaryImageCache))
+      LabeledContent("Unsynced photos", value: size(storage.usage.unsyncedPhotos))
+      LabeledContent("Kept originals", value: size(storage.usage.keptOriginals))
+      LabeledContent("Offline voyages", value: size(storage.usage.offlineVoyages))
+      LabeledContent("Temporary image cache", value: size(storage.usage.temporaryImageCache))
       Toggle(
         "Keep uploaded originals on this device",
-        isOn: Binding(
-          get: { keepOriginals },
-          set: { keep in
-            if keep {
-              Task { await setKeepOriginals(true) }
-            } else {
-              changePreference = true
-              confirmCleanup = true
-            }
-          }
-        )
+        isOn: storage.keepOriginals(model: model)
       )
       Text(
         "Pending, failed and uncertain photos are kept. Cleanup requires a ready server photo and a verified local owner copy. The server cannot return your original uploads."
@@ -44,35 +26,22 @@ struct StorageSettingsSections: View {
       if model.workspace != nil {
         NavigationLink("Manage downloads", value: SceneDestination.downloads)
         Button("Remove uploaded originals") {
-          changePreference = false
-          confirmCleanup = true
+          storage.requestCleanup(changePreference: false)
         }
         NavigationLink("Export local draft", value: SceneDestination.export)
       }
       Button("Clear temporary cache") {
-        Task {
-          do {
-            try await model.client.imageCache?.clear()
-            await refresh()
-          } catch { model.error = error.localizedDescription }
-        }
+        Task { await storage.clearCache(model: model) }
       }
       Text(
         "Local drafts are excluded from automatic cloud backup. Deleting the app or losing the device can lose unsynced work."
       )
       .font(.footnote)
     }
-    .task { await refresh() }
-    .alert("Remove eligible uploaded originals?", isPresented: $confirmCleanup) {
+    .task(id: model.activeAccountId) { await storage.refresh(model: model) }
+    .alert("Remove eligible uploaded originals?", isPresented: $storage.confirmCleanup) {
       Button("Remove eligible originals", role: .destructive) {
-        Task {
-          if changePreference {
-            await setKeepOriginals(false)
-          } else {
-            await model.removeUploadedOriginals()
-          }
-          await refresh()
-        }
+        Task { await storage.removeOriginals(model: model) }
       }
       Button("Cancel", role: .cancel) {}
     } message: {
@@ -85,20 +54,66 @@ struct StorageSettingsSections: View {
   private func size(_ bytes: Int64) -> String {
     ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
   }
+}
 
-  private func setKeepOriginals(_ keep: Bool) async {
-    let account = model.activeAccountId
-    await model.setPreference(.keepOriginals, value: keep, accountId: account)
+@MainActor
+@Observable
+final class StorageSettingsPresentation {
+  private(set) var usage = StorageBreakdown()
+  var confirmCleanup = false
+  private var changePreference = false
+
+  func keepOriginals(model: AppModel) -> Binding<Bool> {
+    Binding(
+      get: { (model.workspace?.policy ?? model.guestPolicy).keepOriginals },
+      set: { keep in
+        if keep {
+          let account = model.activeAccountId
+          Task { await model.setPreference(.keepOriginals, value: true, accountId: account) }
+        } else {
+          self.requestCleanup(changePreference: true)
+        }
+      }
+    )
   }
 
-  private func refresh() async {
+  func requestCleanup(changePreference: Bool) {
+    self.changePreference = changePreference
+    confirmCleanup = true
+  }
+
+  func removeOriginals(model: AppModel) async {
+    if changePreference {
+      await model.setPreference(.keepOriginals, value: false, accountId: model.activeAccountId)
+    } else {
+      await model.removeUploadedOriginals()
+    }
+    await refresh(model: model)
+  }
+
+  func clearCache(model: AppModel) async {
     do {
-      if let account = model.activeAccountId, let storage = model.storage {
-        usage = try await storage.breakdown(accountId: account)
-      } else {
-        usage.temporaryImageCache = try await model.client.imageCache?.byteCount() ?? 0
-      }
+      try await model.client.imageCache?.clear()
+      await refresh(model: model)
     } catch { model.error = error.localizedDescription }
+  }
+
+  func refresh(model: AppModel) async {
+    let account = model.activeAccountId
+    do {
+      var breakdown = StorageBreakdown()
+      if let account, let storage = model.storage {
+        breakdown = try await storage.breakdown(accountId: account)
+      } else {
+        breakdown.temporaryImageCache = try await model.client.imageCache?.byteCount() ?? 0
+      }
+      guard model.activeAccountId == account, !Task.isCancelled else { return }
+      usage = breakdown
+    } catch {
+      guard model.activeAccountId == account, !Task.isCancelled else { return }
+      usage = StorageBreakdown()
+      model.error = error.localizedDescription
+    }
   }
 }
 
@@ -204,7 +219,12 @@ struct ExportVoyageView: View {
   let voyageId: UUID
 
   @State
-  private var export = VoyageExport()
+  private var export: VoyageExport
+
+  init(voyageId: UUID, export: VoyageExport = VoyageExport()) {
+    self.voyageId = voyageId
+    _export = State(initialValue: export)
+  }
 
   @State
   private var exporting = false

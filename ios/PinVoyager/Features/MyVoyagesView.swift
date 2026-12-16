@@ -100,18 +100,9 @@ struct MyVoyagesView: View {
         deletingIsLocalOnly ? "Delete from this iPhone" : "Delete voyage and its photos",
         role: .destructive
       ) {
-        if let id = deleting?.id, let account = model.activeAccountId {
-          let localOnly = deletingIsLocalOnly
-          Task {
-            await model.perform {
-              if localOnly {
-                guard let discard = model.localDiscard else { throw FileVaultError.missingSource }
-                try await discard.deleteLocalOnly(accountId: account, voyageId: id)
-              } else {
-                try await model.repository.deleteVoyage(accountId: account, voyageId: id)
-              }
-            }
-          }
+        if let deleting, let account = model.activeAccountId {
+          let action = VoyageDeletion(voyage: deleting, workspace: model.workspace)
+          Task { await action.perform(account: account, model: model) }
         }
         deleting = nil
       }
@@ -131,10 +122,7 @@ struct MyVoyagesView: View {
 
   private var deletingIsLocalOnly: Bool {
     guard let deleting else { return false }
-    return deleting.serverId == nil
-      && model.workspace?.operations.filter { $0.voyageId == deleting.id }.allSatisfy {
-        $0.request == nil
-      } == true
+    return VoyageDeletion(voyage: deleting, workspace: model.workspace).localOnly
   }
 
   private var voyages: [LocalVoyage] {
@@ -151,5 +139,31 @@ struct MyVoyagesView: View {
       return "Changes waiting to sync"
     }
     return voyage.serverId == nil ? "Saved on this iPhone" : "Uploaded"
+  }
+}
+
+struct VoyageDeletion {
+  let id: UUID
+  let localOnly: Bool
+
+  init(voyage: LocalVoyage, workspace: Workspace?) {
+    id = voyage.id
+    localOnly =
+      voyage.serverId == nil
+      && workspace?.operations.filter {
+        $0.voyageId == voyage.id
+      }.allSatisfy { $0.request == nil } == true
+  }
+
+  @MainActor
+  func perform(account: UUID, model: AppModel) async {
+    await model.perform {
+      if localOnly {
+        guard let discard = model.localDiscard else { throw FileVaultError.missingSource }
+        try await discard.deleteLocalOnly(accountId: account, voyageId: id)
+      } else {
+        try await model.repository.deleteVoyage(accountId: account, voyageId: id)
+      }
+    }
   }
 }

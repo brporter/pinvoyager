@@ -16,6 +16,17 @@ final class GalleryNavigation {
     self.selectedId = selectedId.flatMap { ids.contains($0) ? $0 : nil } ?? ids.first
   }
 
+  var selection: Binding<UUID?> {
+    Binding(get: { self.selectedId }, set: { if let id = $0 { self.select(id) } })
+  }
+
+  func zoom(for id: UUID) -> Binding<Bool> {
+    Binding(
+      get: { self.selectedId == id && self.zoomed },
+      set: { if self.selectedId == id { self.zoomed = $0 } }
+    )
+  }
+
   func select(_ id: UUID) {
     guard ids.contains(id), id != selectedId else { return }
     selectedId = id
@@ -86,10 +97,7 @@ struct PhotoGallery<ImageContent: View, Thumbnail: View, Information: View>: Vie
             image(
               id,
               navigation.selectedId == id,
-              Binding(
-                get: { navigation.selectedId == id && navigation.zoomed },
-                set: { if navigation.selectedId == id { navigation.zoomed = $0 } }
-              )
+              navigation.zoom(for: id)
             )
             .containerRelativeFrame([.horizontal, .vertical])
             .id(id)
@@ -97,12 +105,7 @@ struct PhotoGallery<ImageContent: View, Thumbnail: View, Information: View>: Vie
         }.scrollTargetLayout()
       }
       .scrollTargetBehavior(.paging)
-      .scrollPosition(
-        id: Binding(
-          get: { navigation.selectedId },
-          set: { if let id = $0 { navigation.select(id) } }
-        )
-      )
+      .scrollPosition(id: navigation.selection)
       .scrollIndicators(.hidden)
       .scrollDisabled(navigation.zoomed)
       .background(.black)
@@ -234,23 +237,31 @@ struct OwnerGallery: View {
       }
     } information: { id in
       if let photo = photos.first(where: { $0.id == id }) {
-        LabeledContent("Filename", value: photo.filename)
-        LabeledContent("Dimensions", value: "\(photo.width) × \(photo.height)")
-        LabeledContent("Upload state", value: photo.transfer.label)
-        if let date = photo.capturedAt { LabeledContent("Captured", value: date) }
-        if let coordinate = photo.coordinate {
-          LabeledContent(
-            "Exact location — private metadata",
-            value: "\(coordinate.latitude.formatted()), \(coordinate.longitude.formatted())"
-          )
-        } else {
-          Text("No recorded location")
-        }
+        OwnerPhotoInformation(photo: photo)
       }
     } showOnMap: {
       showOnMap?($0)
     } canShowOnMap: { id in
       photos.first { $0.id == id }?.coordinate != nil
+    }
+  }
+}
+
+struct OwnerPhotoInformation: View {
+  let photo: LocalPhoto
+
+  var body: some View {
+    LabeledContent("Filename", value: photo.filename)
+    LabeledContent("Dimensions", value: "\(photo.width) × \(photo.height)")
+    LabeledContent("Upload state", value: photo.transfer.label)
+    if let date = photo.capturedAt { LabeledContent("Captured", value: date) }
+    if let coordinate = photo.coordinate {
+      LabeledContent(
+        "Exact location — private metadata",
+        value: "\(coordinate.latitude.formatted()), \(coordinate.longitude.formatted())"
+      )
+    } else {
+      Text("No recorded location")
     }
   }
 }

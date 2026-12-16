@@ -346,3 +346,125 @@ extension FeatureRenderingTests {
     XCTAssertEqual(model.workspace?.operations.first?.state, .conflict)
   }
 }
+
+extension FeatureRenderingTests {
+  func testLocalAndRemoteVoyageDeletion() async throws {
+    for remote in [false, true] {
+      let model = try offlineModel()
+      var state = workspaceWithPhotos(remote: remote)
+      state.photos.removeAll()
+      let voyage = try XCTUnwrap(state.voyages.first)
+      let account = state.account.id
+      let deletion = VoyageDeletion(voyage: voyage, workspace: state)
+      XCTAssertEqual(deletion.localOnly, !remote)
+      try await model.store.insert(state)
+      await model.restore(accountId: account)
+      await deletion.perform(account: account, model: model)
+      XCTAssertNil(model.error)
+      let saved = try await model.store.read(accountId: account)
+      XCTAssertTrue(model.localVoyages.isEmpty)
+      XCTAssertEqual(saved.canUndoVoyageDeletion(voyage.id), remote)
+      if remote {
+        render(MyVoyagesView(), model: model)
+        try await model.repository.undoVoyageDeletion(accountId: account, voyageId: voyage.id)
+        await model.reloadWorkspace()
+        XCTAssertEqual(model.localVoyages.first?.id, voyage.id)
+      }
+    }
+  }
+
+  func testUnconfirmedUploadPreventsLocalDiscard() throws {
+    var state = workspaceWithPhotos()
+    let voyage = try XCTUnwrap(state.voyages.first)
+    var create = OutboxOperation(
+      accountId: state.account.id,
+      generation: state.account.generation,
+      voyageId: voyage.id,
+      kind: .create(voyage.fields)
+    )
+    state.operations = [create]
+    XCTAssertTrue(VoyageDeletion(voyage: voyage, workspace: state).localOnly)
+    create.request = MutationRequest(method: "POST", path: "/voyages", revision: nil)
+    state.operations = [create]
+    XCTAssertFalse(VoyageDeletion(voyage: voyage, workspace: state).localOnly)
+    XCTAssertFalse(VoyageDeletion(voyage: voyage, workspace: nil).localOnly)
+  }
+}
+
+private struct ReplacementImage: PhotoAcquiring {
+  let filename = "replacement.jpg"
+  let bytes: Data
+
+  func acquire() throws -> URL {
+    let url = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".jpg")
+    try bytes.write(to: url)
+    return url
+  }
+}
+
+extension FeatureRenderingTests {
+  func testReplacementAfterMissingOriginal() async throws {
+    let model = try offlineModel()
+    let state = workspaceWithPhotos(remote: true)
+    let photo = try XCTUnwrap(state.photos.first)
+    let recovery = PhotoRecovery()
+    let closed = await recovery.save(
+      .smaller(512),
+      photo: photo,
+      model: model,
+      publicConsent: false
+    )
+    XCTAssertFalse(closed)
+    XCTAssertNil(recovery.error)
+    try await model.store.insert(state)
+    await model.restore(accountId: state.account.id)
+    let missing = await recovery.save(
+      .smaller(512),
+      photo: photo,
+      model: model,
+      publicConsent: false
+    )
+    XCTAssertFalse(missing)
+    XCTAssertNotNil(recovery.error)
+    XCTAssertFalse(recovery.working)
+    XCTAssertEqual(model.workspace?.photos.first?.deleted, false)
+    let bytes = UIGraphicsImageRenderer(size: CGSize(width: 80, height: 60)).jpegData(
+      withCompressionQuality: 0.9
+    ) {
+      UIColor.systemBlue.setFill()
+      $0.fill(CGRect(x: 0, y: 0, width: 80, height: 60))
+    }
+    let saved = await recovery.save(
+      .replacement(ReplacementImage(bytes: bytes)),
+      photo: photo,
+      model: model,
+      publicConsent: false
+    )
+    XCTAssertTrue(saved)
+    XCTAssertFalse(recovery.working)
+    XCTAssertNil(recovery.error)
+    let photos = try XCTUnwrap(model.workspace?.photos)
+    XCTAssertEqual(photos.first { $0.id == photo.id }?.deleted, true)
+    let copy = try XCTUnwrap(photos.first { $0.filename == "replacement.jpg" })
+    XCTAssertNotEqual(copy.uploadKey, photo.uploadKey)
+    XCTAssertNotNil(copy.source)
+    XCTAssertEqual(copy.order, photo.order)
+  }
+}
+
+extension FeatureRenderingTests {
+  func testOnlinePrecisionPreviewUsesPublicLocation() throws {
+    let model = try offlineModel()
+    model.network = .wifi(constrained: false)
+    let coordinate = Coordinate(latitude: 82.1234, longitude: -122.2345)
+    for choice in Granularity.allCases {
+      let preview = PrecisionPreview(granularity: choice, coordinate: coordinate)
+      XCTAssertEqual(preview.example, choice.apply(coordinate))
+      if choice != .exact { XCTAssertNotEqual(preview.example, coordinate) }
+      render(preview, model: model)
+    }
+    let fallback = PrecisionPreview(granularity: .exact, coordinate: nil)
+    XCTAssertEqual(fallback.example, Coordinate(latitude: 37.7749, longitude: -122.4194))
+    render(fallback, model: model)
+  }
+}

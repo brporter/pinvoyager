@@ -18,10 +18,7 @@ struct VoyageEditor: View {
   var voyage: LocalVoyage?
 
   @State
-  private var fields = VoyageFields()
-
-  @State
-  private var session: VoyageEditSession?
+  var draft = VoyageDraft()
 
   private var publicationArmed: Bool {
     guard let state = model.workspace else { return false }
@@ -34,24 +31,11 @@ struct VoyageEditor: View {
   private var precision = false
 
   @State
-  private var fieldError: String?
-
-  @State
-  private var saving = false
-
-  @State
   private var closeConfirmation = false
 
-  @State
-  private var loaded = false
-
-  @State
-  private var persistenceTask: Task<Void, Never>?
-
-  @State
-  private var finished = false
-
   var body: some View {
+    @Bindable
+    var draft = draft
     NavigationStack {
       Form {
         if publicationArmed {
@@ -65,16 +49,19 @@ struct VoyageEditor: View {
           Section { Text("Saved changes will update the public voyage when synchronized.") }
         }
         Section("Voyage details") {
-          TextField("Voyage name", text: $fields.title).accessibilityIdentifier("Voyage name")
-          if fields.title.unicodeScalars.count > 180 {
-            Text("\(fields.title.unicodeScalars.count) / 200 characters").font(.caption)
+          TextField("Voyage name", text: $draft.fields.title).accessibilityIdentifier("Voyage name")
+          if draft.fields.title.unicodeScalars.count > 180 {
+            Text("\(draft.fields.title.unicodeScalars.count) / 200 characters").font(.caption)
           }
           TextEditor(
-            text: Binding(get: { fields.description ?? "" }, set: { fields.description = $0 })
+            text: Binding(
+              get: { draft.fields.description ?? "" },
+              set: { draft.fields.description = $0 }
+            )
           )
           .frame(height: 180).accessibilityLabel("Description")
-          if (fields.description?.unicodeScalars.count ?? 0) > 7_500 {
-            Text("\(fields.description?.unicodeScalars.count ?? 0) / 8,000 characters").font(
+          if (draft.fields.description?.unicodeScalars.count ?? 0) > 7_500 {
+            Text("\(draft.fields.description?.unicodeScalars.count ?? 0) / 8,000 characters").font(
               .caption
             ).accessibilityIdentifier("voyage.description-count")
           }
@@ -83,21 +70,21 @@ struct VoyageEditor: View {
           Button {
             precision = true
           } label: {
-            LabeledContent("Location precision", value: fields.granularity.label)
+            LabeledContent("Location precision", value: draft.fields.granularity.label)
           }.accessibilityIdentifier("Location precision")
           Text(
             "This controls locations shown publicly. Original photo locations remain available to you. Photos can reveal places through their content too."
           ).font(.footnote)
-          if fields.granularity == .exact {
+          if draft.fields.granularity == .exact {
             Label("Exact recorded locations will be public", systemImage: "location.fill")
               .foregroundStyle(.orange)
           }
         }
-        if let fieldError { Section { ErrorNotice(message: fieldError) } }
+        if let fieldError = draft.fieldError { Section { ErrorNotice(message: fieldError) } }
         Section {
           if voyage == nil {
             Button("Add photos") { save(workingCopyOnly: false, addPhotos: true) }
-              .disabled(saving).frame(maxWidth: .infinity, minHeight: 44)
+              .disabled(draft.saving).frame(maxWidth: .infinity, minHeight: 44)
               .buttonStyle(.borderedProminent)
           }
           Button(
@@ -105,7 +92,7 @@ struct VoyageEditor: View {
               ? "Save draft and close"
               : publicationArmed ? "Save working copy on this iPhone" : "Save changes"
           ) { save(workingCopyOnly: publicationArmed) }
-          .disabled(saving).frame(maxWidth: .infinity, minHeight: 44).buttonStyle(
+          .disabled(draft.saving).frame(maxWidth: .infinity, minHeight: 44).buttonStyle(
             .borderedProminent
           )
           if voyage == nil {
@@ -120,7 +107,7 @@ struct VoyageEditor: View {
       .toolbar {
         ToolbarItem(placement: .cancellationAction) {
           Button(voyage == nil ? "Close" : "Cancel") {
-            if dirty { closeConfirmation = true } else { dismiss() }
+            if draft.dirty { closeConfirmation = true } else { dismiss() }
           }
         }
       }
@@ -132,105 +119,133 @@ struct VoyageEditor: View {
         if voyage == nil {
           Button("Keep draft") {
             Task {
-              if await persist(fields) {
-                finished = true
-                persistenceTask?.cancel()
-                dismiss()
-              }
+              if await draft.keep(model) { dismiss() }
             }
           }
         }
         Button(voyage == nil ? "Discard draft" : "Discard edits", role: .destructive) {
-          persistenceTask?.cancel()
-          Task {
-            do {
-              try await session?.discardWorkingCopy()
-              finished = true
-              await model.reloadWorkspace()
-              dismiss()
-            } catch { fieldError = error.localizedDescription }
-          }
+          Task { if await draft.discard(model) { dismiss() } }
         }
         Button("Continue editing", role: .cancel) {}
       }
     }
     .sheet(isPresented: $precision) {
       PrecisionPickerView(
-        initial: fields.granularity,
+        initial: draft.fields.granularity,
         coordinate: voyage.flatMap { saved in
           model.workspace?.photos(for: saved.id).compactMap(\.coordinate).first
         }
       ) {
-        fields.granularity = $0
+        draft.fields.granularity = $0
       }
     }
-    .interactiveDismissDisabled(dirty)
+    .interactiveDismissDisabled(draft.dirty)
     .onAppear {
-      guard !loaded, let account = model.activeAccountId else { return }
-      session = VoyageEditSession(
-        accountId: account,
-        voyageId: voyage?.id,
-        repository: model.repository
-      )
-      if let voyage {
-        fields =
-          model.workspace?.workingCopies.first(where: { $0.voyageId == voyage.id })?.fields
-          ?? voyage.fields
-      } else {
-        fields = model.workspace?.scratch ?? VoyageFields()
-      }
-      loaded = true
+      guard model.activeAccountId != nil else { return }
+      draft.load(voyage, model: model)
       registerNavigationSave()
     }
-    .onChange(of: fields) { _, value in
-      guard loaded else { return }
+    .onChange(of: draft.fields) { _, _ in
       registerNavigationSave()
-      persistenceTask?.cancel()
-      persistenceTask = Task {
-        do {
-          try await Task.sleep(for: .milliseconds(300))
-          _ = await persist(value)
-        } catch is CancellationError {} catch { fieldError = error.localizedDescription }
-      }
+      draft.schedulePersistence(model)
     }
     .onChange(of: scenePhase) { _, phase in
-      if phase != .active {
-        persistenceTask?.cancel()
-        Task { await persist(fields) }
-      }
+      if phase != .active { draft.flush(model) }
     }
     .onDisappear {
       router.beforeNavigation = nil
-      persistenceTask?.cancel()
-      if !finished && dirty { Task { await persist(fields) } }
+      draft.disappear(model)
     }
   }
 
   private func registerNavigationSave() {
-    let value = fields
-    let session = session
-    router.beforeNavigation = {
-      guard let session, model.activeAccountId == session.accountId else {
-        throw WorkspaceError.locked
-      }
-      persistenceTask?.cancel()
-      try await session.saveWorkingCopy(value)
-      await model.reloadWorkspace()
+    router.beforeNavigation = { [draft, model, dismiss] in
+      try await draft.saveBeforeNavigation(model)
       dismiss()
     }
   }
 
-  private var dirty: Bool {
-    voyage.map { $0.fields != fields }
-      ?? (!fields.title.isEmpty || !(fields.description ?? "").isEmpty)
+  private func save(workingCopyOnly: Bool, addPhotos: Bool = false) {
+    Task {
+      if await draft.save(
+        model,
+        router: router,
+        workingCopyOnly: workingCopyOnly,
+        addPhotos: addPhotos
+      ) {
+        dismiss()
+        await model.sync()
+      }
+    }
+  }
+}
+
+@MainActor
+@Observable
+final class VoyageDraft {
+  var fields = VoyageFields()
+  private(set) var fieldError: String?
+  private(set) var saving = false
+  private var original: VoyageFields?
+  private var session: VoyageEditSession?
+  private var finished = false
+  private var persistenceTask: Task<Void, Never>?
+
+  var dirty: Bool {
+    original.map { $0 != fields } ?? (!fields.title.isEmpty || !(fields.description ?? "").isEmpty)
   }
 
-  @discardableResult
-  private func persist(_ value: VoyageFields) async -> Bool {
+  func load(_ voyage: LocalVoyage?, model: AppModel) {
+    guard session == nil, let account = model.activeAccountId else { return }
+    session = VoyageEditSession(
+      accountId: account,
+      voyageId: voyage?.id,
+      repository: model.repository
+    )
+    original = voyage?.fields
+    if let voyage {
+      fields =
+        model.workspace?.workingCopies.first(where: { $0.voyageId == voyage.id })?.fields
+        ?? voyage.fields
+    } else {
+      fields = model.workspace?.scratch ?? VoyageFields()
+    }
+  }
+
+  func schedulePersistence(_ model: AppModel) {
+    guard session != nil else { return }
+    persistenceTask?.cancel()
+    persistenceTask = Task { [weak self] in
+      try? await Task.sleep(for: .milliseconds(300))
+      guard !Task.isCancelled else { return }
+      _ = await self?.persist(model)
+    }
+  }
+
+  func flush(_ model: AppModel) {
+    persistenceTask?.cancel()
+    persistenceTask = Task { _ = await persist(model) }
+  }
+
+  func disappear(_ model: AppModel) {
+    persistenceTask?.cancel()
+    if !finished && dirty { flush(model) }
+  }
+
+  func saveBeforeNavigation(_ model: AppModel) async throws {
+    guard let session, model.activeAccountId == session.accountId else {
+      throw WorkspaceError.locked
+    }
+    persistenceTask?.cancel()
+    try await session.saveWorkingCopy(fields)
+    await model.reloadWorkspace()
+  }
+
+  private func persist(_ model: AppModel) async -> Bool {
     guard !finished, !Task.isCancelled, let session, model.activeAccountId == session.accountId
     else { return false }
     do {
-      try await session.saveWorkingCopy(value)
+      try await session.saveWorkingCopy(fields)
       await model.reloadWorkspace()
       return true
     } catch {
@@ -239,29 +254,57 @@ struct VoyageEditor: View {
     }
   }
 
-  private func save(workingCopyOnly: Bool, addPhotos: Bool = false) {
-    guard let session, model.activeAccountId == session.accountId else { return }
+  func keep(_ model: AppModel) async -> Bool {
+    guard await persist(model) else { return false }
+    finished = true
+    persistenceTask?.cancel()
+    return true
+  }
+
+  func discard(_ model: AppModel) async -> Bool {
+    guard let session, model.activeAccountId == session.accountId else { return false }
+    persistenceTask?.cancel()
+    do {
+      try await session.discardWorkingCopy()
+      finished = true
+      await model.reloadWorkspace()
+      return true
+    } catch {
+      fieldError = error.localizedDescription
+      return false
+    }
+  }
+
+  func save(
+    _ model: AppModel,
+    router: SceneRouter,
+    workingCopyOnly: Bool,
+    addPhotos: Bool = false
+  ) async -> Bool {
+    guard !saving, !finished, let session, model.activeAccountId == session.accountId else {
+      return false
+    }
     saving = true
     persistenceTask?.cancel()
-    Task {
-      defer { saving = false }
-      do {
-        let savedId: UUID?
-        if workingCopyOnly {
-          try await session.saveWorkingCopy(fields)
-          savedId = voyage?.id
-        } else {
-          savedId = try await session.commit(fields)
-        }
-        await model.reloadWorkspace()
-        guard model.activeAccountId == session.accountId else { return }
-        if voyage == nil, let savedId {
-          router.creationCompleted(voyageId: savedId, addPhotos: addPhotos)
-        }
-        finished = true
-        dismiss()
-        await model.sync()
-      } catch { fieldError = error.localizedDescription }
+    defer { saving = false }
+    do {
+      let savedId: UUID?
+      if workingCopyOnly {
+        try await session.saveWorkingCopy(fields)
+        savedId = session.voyageId
+      } else {
+        savedId = try await session.commit(fields)
+      }
+      await model.reloadWorkspace()
+      guard model.activeAccountId == session.accountId else { return false }
+      if session.voyageId == nil, let savedId {
+        router.creationCompleted(voyageId: savedId, addPhotos: addPhotos)
+      }
+      finished = true
+      return true
+    } catch {
+      fieldError = error.localizedDescription
+      return false
     }
   }
 }

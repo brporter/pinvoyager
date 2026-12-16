@@ -1,5 +1,6 @@
 import PinVoyagerData
 import PinVoyagerDomain
+import SwiftUI
 import UIKit
 import XCTest
 
@@ -67,5 +68,80 @@ final class StorageViewsTests: XCTestCase {
     coordinator.documentPicker(picker, didPickDocumentsAt: [])
     coordinator.documentPickerWasCancelled(picker)
     XCTAssertEqual(results, [url, nil, nil])
+  }
+}
+
+extension StorageViewsTests {
+  func testCleanupRequiresConfirmationAndNeverRemovesUnsyncedFiles() async throws {
+    var state = workspaceWithPhotos()
+    state.policy.keepOriginals = true
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let vault = try FileVault(root: root)
+    for photo in state.photos {
+      try await vault.write(
+        Data(repeating: 3, count: 10),
+        relativePath: try XCTUnwrap(photo.source?.relativePath),
+        accountId: state.account.id
+      )
+    }
+    let app = try await makeSettingsApp(state, vault: vault)
+    let settings = StorageSettingsPresentation()
+    let toggle = settings.keepOriginals(model: app)
+    await settings.refresh(model: app)
+    XCTAssertEqual(settings.usage.unsyncedPhotos, 30)
+    settings.requestCleanup(changePreference: false)
+    XCTAssertTrue(settings.confirmCleanup)
+    await settings.removeOriginals(model: app)
+    XCTAssertTrue(toggle.wrappedValue)
+    XCTAssertEqual(settings.usage.unsyncedPhotos, 30)
+    settings.confirmCleanup = false
+    toggle.wrappedValue = false
+    XCTAssertTrue(settings.confirmCleanup)
+    XCTAssertTrue(toggle.wrappedValue)
+    await settings.removeOriginals(model: app)
+    XCTAssertFalse(toggle.wrappedValue)
+    XCTAssertEqual(settings.usage.unsyncedPhotos, 30)
+    toggle.wrappedValue = true
+    try await awaitFeature { toggle.wrappedValue }
+    await settings.clearCache(model: app)
+    XCTAssertEqual(settings.usage.unsyncedPhotos, 30)
+    XCTAssertNil(app.error)
+    app.activeAccountId = nil
+    app.workspace = nil
+    await settings.refresh(model: app)
+    XCTAssertEqual(settings.usage, StorageBreakdown())
+  }
+
+  func testLockedStorageDoesNotDisplayUsage() async throws {
+    var state = workspaceWithPhotos()
+    state.account.access = .locked
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let app = try await makeSettingsApp(state, vault: FileVault(root: root))
+    let settings = StorageSettingsPresentation()
+    await settings.refresh(model: app)
+    XCTAssertEqual(settings.usage, StorageBreakdown())
+    XCTAssertEqual(app.error, WorkspaceError.locked.localizedDescription)
+  }
+
+  func testOpeningExportShowsMissingOriginalsWithoutCreatingAnArchive() async throws {
+    let state = workspaceWithPhotos()
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let app = try await makeSettingsApp(state, vault: FileVault(root: root))
+    let export = VoyageExport()
+    let window = try hostFeature(
+      ExportVoyageView(voyageId: state.voyages[0].id, export: export),
+      app: app,
+      router: SceneRouter()
+    )
+    defer { window.isHidden = true }
+    try await awaitFeature { export.preview != nil }
+    window.layoutIfNeeded()
+    XCTAssertEqual(export.preview?.missingOriginals.count, 3)
+    XCTAssertEqual(export.preview?.includedFiles, 0)
+    XCTAssertNil(export.archive)
+    XCTAssertNil(app.error)
   }
 }

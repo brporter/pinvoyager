@@ -22,10 +22,7 @@ struct PhotoRecoveryView: View {
   private var publicConsent = false
 
   @State
-  private var working = false
-
-  @State
-  private var error: String?
+  private var recovery = PhotoRecovery()
 
   private var published: Bool {
     model.workspace?.voyages.first { $0.id == photo.voyageId }?.confirmedPublished == true
@@ -44,7 +41,7 @@ struct PhotoRecoveryView: View {
           }
           PhotosPicker(selection: $selected, matching: .images, preferredItemEncoding: .current) {
             Label("Choose a replacement source", systemImage: "photo")
-          }.disabled(working || (published && !publicConsent))
+          }.disabled(recovery.working || (published && !publicConsent))
         }
         if photo.source != nil {
           Section("Smaller supported copy") {
@@ -54,32 +51,60 @@ struct PhotoRecoveryView: View {
             Picker("JPEG longest edge", selection: $maximum) {
               ForEach([512, 1024, 2048], id: \.self) { Text("\($0) pixels").tag($0) }
             }
-            Button("Create smaller JPEG copy") { Task { await recover(smaller: true) } }
-              .disabled(working || (published && !publicConsent))
+            Button("Create smaller JPEG copy") { Task { await recover(.smaller(maximum)) } }
+              .disabled(recovery.working || (published && !publicConsent))
           }
         }
-        if working { ProgressView("Saving replacement") }
-        if let error { ErrorNotice(message: error) }
+        if recovery.working { ProgressView("Saving replacement") }
+        if let error = recovery.error { ErrorNotice(message: error) }
       }.navigationTitle("Recover photograph")
-        .toolbar { Button("Close") { dismiss() }.disabled(working) }
+        .toolbar { Button("Close") { dismiss() }.disabled(recovery.working) }
         .onChange(of: selected) { _, item in
-          if item != nil { Task { await recover(smaller: false) } }
+          if let item {
+            let source = PickerPhotoSource(item: item, filename: photo.filename)
+            Task { await recover(.replacement(source)) }
+          }
         }
-    }.interactiveDismissDisabled(working)
+    }.interactiveDismissDisabled(recovery.working)
   }
 
-  private func recover(smaller: Bool) async {
-    guard !working, let accountId = model.activeAccountId, let vault = model.vault else { return }
+  private func recover(_ source: PhotoRecovery.Source) async {
+    guard !recovery.working else { return }
+    defer { selected = nil }
+    if await recovery.save(source, photo: photo, model: model, publicConsent: publicConsent) {
+      dismiss()
+    }
+  }
+}
+
+@MainActor
+@Observable
+final class PhotoRecovery {
+  enum Source {
+    case smaller(Int)
+    case replacement(any PhotoAcquiring)
+  }
+
+  private(set) var working = false
+  private(set) var error: String?
+
+  func save(
+    _ source: Source,
+    photo: LocalPhoto,
+    model: AppModel,
+    publicConsent: Bool
+  ) async -> Bool {
+    guard !working, let accountId = model.activeAccountId, let vault = model.vault else {
+      return false
+    }
     working = true
     error = nil
-    defer {
-      working = false
-      selected = nil
-    }
+    defer { working = false }
     let importer = PhotoImportService(store: model.store, vault: vault)
     let limit = model.capabilities?.maxUploadBytes ?? 25 * 1_024 * 1_024
     do {
-      if smaller {
+      switch source {
+      case .smaller(let maximum):
         try await importer.makeSmallerCopy(
           accountId: accountId,
           photoId: photo.id,
@@ -87,20 +112,21 @@ struct PhotoRecoveryView: View {
           maxDimension: maximum,
           publicConsent: publicConsent
         )
-      } else if let selected {
+      case .replacement(let replacement):
         try await importer.replace(
-          PickerPhotoSource(item: selected, filename: photo.filename),
+          replacement,
           accountId: accountId,
           photoId: photo.id,
           maxBytes: limit,
           publicConsent: publicConsent
         )
-      } else {
-        return
       }
       await model.reloadWorkspace()
       model.scheduleSync()
-      dismiss()
-    } catch { self.error = error.localizedDescription }
+      return true
+    } catch {
+      self.error = error.localizedDescription
+      return false
+    }
   }
 }

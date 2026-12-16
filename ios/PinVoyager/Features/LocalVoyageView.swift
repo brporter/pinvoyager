@@ -33,16 +33,7 @@ struct LocalVoyageView: View {
   private var unpublishConfirmation = false
 
   @State
-  private var galleryPhoto: LocalPhoto?
-
-  @State
-  private var galleryMembers: Set<UUID>?
-
-  @State
-  private var galleryAnchor: UUID?
-
-  @State
-  private var selectedMapPhoto: UUID?
+  var actions = VoyageOwnerActions()
 
   @AccessibilityFocusState
   private var focusedPhoto: UUID?
@@ -56,9 +47,6 @@ struct LocalVoyageView: View {
   @State
   private var removeDownload = false
 
-  @State
-  private var lastRemovedPhoto: UUID?
-
   private var publicationArmed: Bool {
     guard let state = model.workspace else { return false }
     return state.publicationIntents.contains {
@@ -67,6 +55,8 @@ struct LocalVoyageView: View {
   }
 
   var body: some View {
+    @Bindable
+    var actions = actions
     if let voyage = model.workspace?.voyages.first(where: { $0.id == id && !$0.deleted }) {
       List {
         Section {
@@ -86,19 +76,10 @@ struct LocalVoyageView: View {
         Section {
           Toggle("Private locations (only you)", isOn: $privateLocations)
           VoyageMapView(
-            pins: photos.compactMap { photo in
-              photo.coordinate.map {
-                MapPhotoPin(
-                  id: photo.id,
-                  coordinate: privateLocations ? $0 : voyage.fields.granularity.apply($0)
-                )
-              }
-            },
-            selectedPhotoId: selectedMapPhoto
+            pins: actions.pins(voyage, photos: photos, privateLocations: privateLocations),
+            selectedPhotoId: actions.selectedMapPhoto
           ) { members in
-            galleryMembers = Set(members)
-            galleryPhoto = photos.first { members.contains($0.id) }
-            galleryAnchor = galleryPhoto?.id
+            actions.openCluster(members, photos: photos)
           }
           Text(
             privateLocations
@@ -110,9 +91,7 @@ struct LocalVoyageView: View {
         ) {
           ForEach(photos) { photo in
             Button {
-              galleryMembers = nil
-              galleryAnchor = photo.id
-              galleryPhoto = photo
+              actions.open(photo)
             } label: {
               HStack {
                 if let remote = photo.serverId, photo.source == nil, photo.offlineCopy == nil {
@@ -184,23 +163,14 @@ struct LocalVoyageView: View {
       }
       .navigationTitle(voyage.fields.title).navigationBarTitleDisplayMode(.inline)
       .safeAreaInset(edge: .bottom) {
-        if let photoId = lastRemovedPhoto,
+        if let photoId = actions.lastRemovedPhoto,
           model.workspace?.canUndoPhotoRemoval([photoId]) == true
         {
           HStack {
             Text("Photo removed")
             Spacer()
             Button("Undo removal") {
-              guard let accountId = model.activeAccountId else { return }
-              Task {
-                await model.perform {
-                  try await model.repository.undoPhotoRemoval(
-                    accountId: accountId,
-                    photoId: photoId
-                  )
-                }
-                lastRemovedPhoto = nil
-              }
+              Task { await actions.undoRemoval(photoId, model: model) }
             }
           }.padding().background(.regularMaterial)
         }
@@ -218,13 +188,7 @@ struct LocalVoyageView: View {
           guard !model.offline, model.signedIn, phase == .active else { return nil }
           await model.sync()
           await model.refreshVoyage(id)
-          let intents = model.workspace?.publicationIntents.filter { $0.voyageId == id } ?? []
-          guard
-            photos.contains(where: { $0.serverId != nil && $0.variant == .pending })
-              || intents.contains(where: \.isArmed)
-          else { return nil }
-          return photos.map { "\($0.id):\($0.variant.rawValue)" }
-            + intents.map { "\($0.id):\($0.status.rawValue)" }
+          return actions.pollingState(id, workspace: model.workspace)
         }
       }
       .onChange(of: router.ownerAction, initial: true) { _, action in
@@ -243,9 +207,12 @@ struct LocalVoyageView: View {
       .sheet(item: $recovering) { PhotoRecoveryView(photo: $0) }
       .sheet(isPresented: $importing) { PhotoImportView(voyage: voyage) }
       .sheet(isPresented: $publication) { PublicationReview(voyageId: id) }
-      .fullScreenCover(item: $galleryPhoto, onDismiss: { focusedPhoto = galleryAnchor }) { photo in
-        OwnerGallery(voyageId: id, selectedId: photo.id, members: galleryMembers) {
-          selectedMapPhoto = $0
+      .fullScreenCover(
+        item: $actions.galleryPhoto,
+        onDismiss: { focusedPhoto = actions.galleryAnchor }
+      ) { photo in
+        OwnerGallery(voyageId: id, selectedId: photo.id, members: actions.galleryMembers) {
+          actions.selectedMapPhoto = $0
         }
       }
       .confirmationDialog(
@@ -263,13 +230,8 @@ struct LocalVoyageView: View {
         titleVisibility: .visible
       ) {
         Button("Remove from voyage", role: .destructive) {
-          if let photoId = removing?.id, let accountId = model.activeAccountId {
-            Task {
-              await model.perform {
-                try await model.repository.removePhoto(accountId: accountId, photoId: photoId)
-                lastRemovedPhoto = photoId
-              }
-            }
+          if let photo = removing {
+            Task { await actions.remove(photo, model: model) }
           }
           removing = nil
         }
@@ -284,14 +246,7 @@ struct LocalVoyageView: View {
         titleVisibility: .visible
       ) {
         Button("Make voyage private") {
-          if let accountId = model.activeAccountId {
-            Task {
-              await model.perform {
-                try await model.repository.unpublish(accountId: accountId, voyageId: id)
-              }
-              await model.sync()
-            }
-          }
+          Task { await actions.unpublish(id, model: model) }
         }
       } message: {
         Text("The voyage remains public until the server confirms unpublication.")
@@ -360,28 +315,13 @@ struct PublicationReview: View {
   }
 
   private var validationMessage: String? {
-    guard let state = model.workspace,
-      let voyage = state.voyages.first(where: { $0.id == voyageId })
-    else { return "Open a saved voyage to review publication." }
-    do {
-      _ = try PublicationIntent.review(
-        voyage: voyage,
-        photos: state.photos(for: voyageId),
-        at: Date()
-      )
-      return nil
-    } catch { return error.localizedDescription }
+    VoyageOwnerActions.validationMessage(voyageId, workspace: model.workspace)
   }
 
   private func queue() {
-    guard let accountId = model.activeAccountId else { return }
     Task {
-      do {
-        _ = try await model.repository.queuePublication(accountId: accountId, voyageId: voyageId)
-        queued = true
-        await model.reloadWorkspace()
-        await model.sync()
-      } catch { model.error = error.localizedDescription }
+      queued = await VoyageOwnerActions.queue(voyageId, accepted: accepted, model: model)
+      if queued { await model.sync() }
     }
   }
 }
@@ -390,4 +330,94 @@ private struct LocalRefreshRequest: Hashable {
   let voyageId: UUID
   let access: PublicAccess
   let active: Bool
+}
+
+@MainActor
+@Observable
+final class VoyageOwnerActions {
+  var galleryPhoto: LocalPhoto?
+  private(set) var galleryMembers: Set<UUID>?
+  private(set) var galleryAnchor: UUID?
+  var selectedMapPhoto: UUID?
+  private(set) var lastRemovedPhoto: UUID?
+
+  func open(_ photo: LocalPhoto) {
+    galleryMembers = nil
+    galleryAnchor = photo.id
+    galleryPhoto = photo
+  }
+
+  func openCluster(_ members: [UUID], photos: [LocalPhoto]) {
+    let selected = Set(members)
+    galleryMembers = selected
+    galleryPhoto = photos.first { selected.contains($0.id) }
+    galleryAnchor = galleryPhoto?.id
+  }
+
+  func pins(_ voyage: LocalVoyage, photos: [LocalPhoto], privateLocations: Bool) -> [MapPhotoPin] {
+    photos.compactMap { photo in
+      photo.coordinate.map {
+        MapPhotoPin(
+          id: photo.id,
+          coordinate: privateLocations ? $0 : voyage.fields.granularity.apply($0)
+        )
+      }
+    }
+  }
+
+  func pollingState(_ id: UUID, workspace: Workspace?) -> [String]? {
+    let photos = workspace?.photos(for: id) ?? []
+    let intents = workspace?.publicationIntents.filter { $0.voyageId == id } ?? []
+    guard
+      photos.contains(where: { $0.serverId != nil && $0.variant == .pending })
+        || intents.contains(where: \.isArmed)
+    else { return nil }
+    return photos.map { "\($0.id):\($0.variant.rawValue)" }
+      + intents.map { "\($0.id):\($0.status.rawValue)" }
+  }
+
+  func remove(_ photo: LocalPhoto, model: AppModel) async {
+    guard let accountId = model.activeAccountId else { return }
+    await model.perform {
+      try await model.repository.removePhoto(accountId: accountId, photoId: photo.id)
+      lastRemovedPhoto = photo.id
+    }
+  }
+
+  func undoRemoval(_ photoId: UUID, model: AppModel) async {
+    guard let accountId = model.activeAccountId else { return }
+    await model.perform {
+      try await model.repository.undoPhotoRemoval(accountId: accountId, photoId: photoId)
+      lastRemovedPhoto = nil
+    }
+  }
+
+  func unpublish(_ id: UUID, model: AppModel) async {
+    guard let accountId = model.activeAccountId else { return }
+    await model.perform {
+      try await model.repository.unpublish(accountId: accountId, voyageId: id)
+    }
+    await model.sync()
+  }
+
+  static func validationMessage(_ id: UUID, workspace: Workspace?) -> String? {
+    guard let state = workspace, let voyage = state.voyages.first(where: { $0.id == id })
+    else { return "Open a saved voyage to review publication." }
+    do {
+      _ = try PublicationIntent.review(voyage: voyage, photos: state.photos(for: id), at: Date())
+      return nil
+    } catch { return error.localizedDescription }
+  }
+
+  static func queue(_ id: UUID, accepted: Bool, model: AppModel) async -> Bool {
+    guard accepted, let accountId = model.activeAccountId else { return false }
+    do {
+      _ = try await model.repository.queuePublication(accountId: accountId, voyageId: id)
+      await model.reloadWorkspace()
+      return true
+    } catch {
+      model.error = error.localizedDescription
+      return false
+    }
+  }
 }

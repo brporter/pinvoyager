@@ -1,8 +1,9 @@
-import PinVoyagerData
 import PinVoyagerDomain
+import SwiftUI
 import XCTest
 
 @testable import PinVoyager
+@testable import PinVoyagerData
 
 private struct SettingsPreferences: DevicePreferences {
   func load() async throws -> SyncPolicy { SyncPolicy() }
@@ -118,5 +119,255 @@ final class AccountViewTests: XCTestCase {
     // The block remains in force until the server confirms the change.
     XCTAssertEqual(app.workspace?.blockedAccounts, [selected, retained])
     XCTAssertEqual(app.workspace?.operations.first?.kind, .block(userId: selected, blocked: false))
+  }
+}
+
+extension AccountViewTests {
+  func testSigningOutLocksOrDeletesOnlyTheChosenDraftsAndRejectsDoubleTaps() async throws {
+    for purge in [false, true] {
+      let state = workspaceWithPhotos()
+      let account = state.account.id
+      let app = try await makeSettingsApp(state)
+      let action = SignOutPresentation()
+      XCTAssertTrue(action.armedPublicationIds(in: nil).isEmpty)
+      let task = try XCTUnwrap(action.start(purge ? .deleteDrafts : .keepDrafts, model: app))
+      XCTAssertTrue(action.signingOut)
+      XCTAssertNil(action.start(.deleteDrafts, model: app))
+      await task.value
+      XCTAssertFalse(action.signingOut)
+      XCTAssertNil(app.activeAccountId)
+      XCTAssertNil(action.start(.keepDrafts, model: app))
+      let accounts = try await app.store.accountIds()
+      XCTAssertEqual(accounts, purge ? [] : [account])
+      if !purge {
+        let saved = try await app.store.read(accountId: account)
+        XCTAssertEqual(saved.account.access, .locked)
+        XCTAssertEqual(saved.photos.count, state.photos.count)
+      }
+    }
+  }
+
+  func testPendingSignOutDoesNotTouchAReplacementAccount() async throws {
+    let state = workspaceWithPhotos()
+    let app = try await makeSettingsApp(state)
+    let replacement = unlockedWorkspace()
+    try await app.store.insert(replacement)
+    let action = SignOutPresentation()
+    let task = try XCTUnwrap(action.start(.deleteDrafts, model: app))
+    app.activeAccountId = replacement.account.id
+    app.workspace = replacement
+    await task.value
+    XCTAssertEqual(app.activeAccountId, replacement.account.id)
+    let accounts = try await app.store.accountIds()
+    XCTAssertEqual(Set(accounts), [state.account.id, replacement.account.id])
+    XCTAssertFalse(action.signingOut)
+  }
+
+  func testPublicationWinningCancellationNeedsAnotherChoiceBeforeSignOut() async throws {
+    var state = workspaceWithPhotos(remote: true)
+    let voyage = state.voyages[0]
+    var intent = try PublicationIntent.review(voyage: voyage, photos: state.photos, at: Date())
+    let remoteId = UUID()
+    intent.serverId = remoteId
+    intent.status = .processing
+    state.publicationIntents = [intent]
+    var operation = OutboxOperation(
+      accountId: state.account.id,
+      generation: 0,
+      voyageId: voyage.id,
+      kind: .publish(intentId: intent.id)
+    )
+    operation.state = .applied
+    state.operations = [operation]
+    let app = try await makeSettingsApp(state, replies: [response(204, "")])
+    app.network = .wifi(constrained: false)
+    app.capabilities = try APIJSON.decoder().decode(
+      ClientCapabilities.self,
+      from: Data(
+        contentsOf: Fixtures.directory("api").appendingPathComponent("native_capabilities.json")
+      )
+    )
+    let remote = StubSyncRemote()
+    let receipt = OperationReceipt.publication(
+      intentId: remoteId,
+      status: .published,
+      revision: "7",
+      confirmedPublished: true
+    )
+    await remote.setPublicationResult(receipt)
+    await remote.setOutcomes([receipt])
+    app.coordinators[state.account.id] = SyncCoordinator(store: app.store, remote: remote)
+    let action = SignOutPresentation()
+    XCTAssertEqual(action.armedPublicationIds(in: app.workspace), [intent.id])
+    await action.start(.cancelPublication, model: app)?.value
+    XCTAssertEqual(action.publishedBeforeSignOut, [voyage.id])
+    XCTAssertTrue(app.signedIn)
+    let window = try hostFeature(AccountView(departure: action), app: app, router: SceneRouter())
+    defer { window.isHidden = true }
+    await remote.setOutcomes([
+      .applied(targetId: try XCTUnwrap(voyage.serverId), revision: "8", previousRevision: "7")
+    ])
+    await action.start(.unpublish, model: app)?.value
+    XCTAssertFalse(app.signedIn)
+    let saved = try await app.store.read(accountId: state.account.id)
+    XCTAssertFalse(saved.voyages[0].confirmedPublished)
+  }
+
+  func testDeletionScreenRestoresOnlyActiveRecordAndKeepsItUntilCompletion() async throws {
+    let state = unlockedWorkspace()
+    let id = UUID()
+    let account = state.account.id
+    let app = try await makeSettingsApp(
+      state,
+      replies: [
+        response(200, "{\"id\":\"\(id)\",\"status\":\"complete\"}"), response(204, ""),
+      ]
+    )
+    var record = PendingAccountDeletion(
+      id: id,
+      accountId: account,
+      statusCapability: "fixture",
+      proofToken: nil,
+      appleProofToken: nil,
+      status: .preparing,
+      expiresAt: Date().addingTimeInterval(3600)
+    )
+    for status in [AccountDeletionStatus.preparing, .confirming, .deleting, .prepared] {
+      record.status = status
+      try await app.accountDeletion.recovery.save(record)
+      let deletion = DeletionPreparation()
+      let window = try hostFeature(
+        DeleteAccountView(deletion: deletion),
+        app: app,
+        router: SceneRouter()
+      )
+      defer { window.isHidden = true }
+      try await awaitFeature { deletion.record != nil }
+      XCTAssertEqual(deletion.record, record)
+      await app.removeDeletionStatus(record)
+      let retained = try await app.accountDeletion.recovery.read(accountId: account)
+      XCTAssertEqual(retained, record)
+    }
+    let deletion = DeletionPreparation()
+    await deletion.load(model: app)
+    app.network = .wifi(constrained: false)
+    await deletion.confirm(model: app)
+    XCTAssertFalse(deletion.performing)
+    XCTAssertNil(app.activeAccountId)
+    let terminal = try XCTUnwrap(app.pendingDeletions.first)
+    XCTAssertEqual(terminal.status, .complete)
+    let window = try hostFeature(DeletionRecoveryView(), app: app, router: SceneRouter())
+    defer { window.isHidden = true }
+    await app.removeDeletionStatus(terminal)
+    XCTAssertTrue(app.pendingDeletions.isEmpty)
+  }
+
+  func testReviewingLinkedIdentitiesLeavesCredentialsAndRecoveryUntouched() async throws {
+    let state = unlockedWorkspace()
+    let app = try await makeSettingsApp(state)
+    app.identities = [
+      LinkedIdentity(provider: "apple", linkedAt: "2026-01-01", lastSeenAt: "2026-01-01")
+    ]
+    let router = SceneRouter()
+    for view in [
+      AnyView(SignInMethodsView()), AnyView(DeleteAccountView()),
+      AnyView(DisplayNameView(initialSetup: true)), AnyView(SignInView(linking: true)),
+    ] {
+      let window = try hostFeature(view, app: app, router: router)
+      defer { window.isHidden = true }
+      await Task.yield()
+      XCTAssertTrue(app.signedIn)
+      XCTAssertFalse(router.showingSignIn)
+    }
+    let records = try await app.accountDeletion.recovery.all()
+    XCTAssertTrue(records.isEmpty)
+    XCTAssertEqual(app.identities.map(\.provider), ["apple"])
+  }
+}
+
+@MainActor
+private final class AccountCallbackBrowser: BrowserAuthenticating {
+  let transport: StubHTTP
+  init(_ transport: StubHTTP) { self.transport = transport }
+
+  func open(_ url: URL, ephemeral: Bool) async throws -> URL {
+    XCTAssertFalse(ephemeral)
+    let requests = await transport.requests
+    let bytes = try XCTUnwrap(requests.first?.httpBody)
+    let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+    let state = try XCTUnwrap(payload["state"] as? String)
+    return try XCTUnwrap(URL(string: "pinvoyager://auth/callback?code=fixture&state=\(state)"))
+  }
+}
+
+extension AccountViewTests {
+  private func authenticationAttempt(
+    _ app: AppModel,
+    reply: HTTPResponse
+  ) throws -> AccountAuthentication {
+    let id = UUID()
+    let transport = StubHTTP([
+      response(
+        201,
+        "{\"attempt_id\":\"\(id)\",\"browser_start_url\":\"https://pinvoyager.com/auth/native/attempts/\(id)/start\"}"
+      ), reply,
+    ])
+    let auth = NativeAuthentication(
+      client: APIClient(
+        origin: try testOrigin(),
+        transport: transport,
+        credentials: app.credentials
+      ),
+      credentials: app.credentials
+    )
+    let presentation = AuthenticationPresentation(
+      authentication: auth,
+      browser: AccountCallbackBrowser(transport)
+    )
+    return AccountAuthentication(model: app, window: WindowContext(), presentation: presentation)
+  }
+
+  func testBrowserExchangeAcceptsOnlyTheSessionThatStartedIt() async throws {
+    let bytes = try Data(
+      contentsOf: Fixtures.directory("api").appendingPathComponent("native_session_exchange.json")
+    )
+    let session = try APIJSON.decoder().decode(SessionExchange.self, from: bytes)
+    for stale in [false, true] {
+      let state = unlockedWorkspace()
+      let app = try await makeSettingsApp(state)
+      app.activeAccountId = nil
+      app.workspace = nil
+      let attempt = try authenticationAttempt(app, reply: HTTPResponse(status: 200, body: bytes))
+      if stale {
+        app.activeAccountId = state.account.id
+        app.workspace = state
+      }
+      let accepted = await attempt.signIn(provider: "google", linking: false)
+      XCTAssertEqual(accepted, !stale)
+      XCTAssertEqual(app.activeAccountId, stale ? state.account.id : session.user.id)
+      XCTAssertFalse(attempt.presentation.busy)
+      XCTAssertEqual(app.identities.map(\.provider), stale ? [] : ["google"])
+    }
+  }
+
+  func testDeletionProofCannotPrepareForANewerAccountGeneration() async throws {
+    for stale in [false, true] {
+      let state = unlockedWorkspace()
+      let app = try await makeSettingsApp(state, replies: [response(503, "{}")])
+      let reply = response(
+        200,
+        "{\"proof_token\":\"proof\",\"account_id\":\"\(state.account.id)\",\"purpose\":\"account_deletion\",\"provider\":\"google\",\"expires_at\":\"2036-11-01T00:00:00Z\"}"
+      )
+      let attempt = try authenticationAttempt(app, reply: reply)
+      if stale { app.workspace?.account.generation += 1 }
+      let deletion = DeletionPreparation()
+      deletion.error = "Earlier failure"
+      await attempt.verifyDeletion(provider: "google", deletion: deletion)
+      let record = try await app.accountDeletion.recovery.read(accountId: state.account.id)
+      XCTAssertNil(deletion.error)
+      XCTAssertEqual(record?.status, stale ? nil : .preparing)
+      XCTAssertEqual(record?.proofToken, stale ? nil : "proof")
+      XCTAssertTrue(app.signedIn)
+    }
   }
 }

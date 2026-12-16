@@ -68,7 +68,7 @@ struct PrecisionPreview: View {
   let granularity: Granularity
   var coordinate: Coordinate?
 
-  private var example: Coordinate {
+  var example: Coordinate {
     granularity.apply(coordinate ?? Coordinate(latitude: 37.7749, longitude: -122.4194))
   }
 

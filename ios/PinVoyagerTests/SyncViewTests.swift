@@ -140,3 +140,81 @@ extension SyncViewTests {
     XCTAssertFalse(router.showingSignIn)
   }
 }
+
+extension SyncViewTests {
+  func testSyncPreferencesApplyToSelectedAccountOrGuest() async throws {
+    let state = unlockedWorkspace()
+    let app = try await makeSettingsApp(state)
+    let uploads = app.syncPreference(.uploadsPaused)
+    XCTAssertFalse(uploads.wrappedValue)
+    uploads.wrappedValue = true
+    try await awaitFeature { uploads.wrappedValue }
+    let saved = try await app.store.read(accountId: state.account.id)
+    XCTAssertTrue(saved.policy.areUploadsPaused)
+    XCTAssertFalse(app.guestPolicy.areUploadsPaused)
+    app.workspace = nil
+    app.activeAccountId = nil
+    XCTAssertFalse(uploads.wrappedValue)
+    let wifi = app.syncPreference(.wifiOnly)
+    let initial = wifi.wrappedValue
+    wifi.wrappedValue = !initial
+    try await awaitFeature { wifi.wrappedValue != initial }
+    let unchanged = try await app.store.read(accountId: state.account.id)
+    XCTAssertEqual(unchanged.policy.wifiOnly, state.policy.wifiOnly)
+    XCTAssertFalse(app.publicationNotifications.wrappedValue)
+  }
+
+  func testCellularExceptionOnlyEnablesPendingPhotosInOneBatch() async throws {
+    var state = workspaceWithPhotos()
+    let batch = UUID()
+    state.photos[0].importBatchId = batch
+    state.photos[1].importBatchId = UUID()
+    state.photos[2].importBatchId = batch
+    state.photos[2].serverId = UUID()
+    let app = try await makeSettingsApp(state)
+    let permission = app.batchCellularPermission(batch: batch, photos: [state.photos[0]])
+    XCTAssertFalse(permission.wrappedValue)
+    let selected = state.photos[0].id
+    permission.wrappedValue = true
+    try await awaitFeature {
+      app.workspace?.photos.first { $0.id == selected }?.cellularException == true
+    }
+    let photos = try XCTUnwrap(app.workspace?.photos)
+    XCTAssertEqual(photos.filter { $0.cellularException == true }.map(\.id), [selected])
+    let enabled = app.batchCellularPermission(
+      batch: batch,
+      photos: photos.filter { $0.id == selected }
+    )
+    XCTAssertTrue(enabled.wrappedValue)
+    enabled.wrappedValue = false
+    try await awaitFeature {
+      app.workspace?.photos.allSatisfy { $0.cellularException == nil } == true
+    }
+    XCTAssertNil(app.error)
+  }
+
+  func testOpeningSubmittedReportsNeverSubmitsAgain() async throws {
+    let state = unlockedWorkspace()
+    let app = try await makeSettingsApp(state)
+    let report = ReportSubmission()
+    await report.submit(
+      model: app,
+      accountId: state.account.id,
+      target: "photo",
+      reason: "spam",
+      details: "duplicate"
+    )
+    let original = try XCTUnwrap(app.workspace?.operations.first)
+    for received in [false, true] {
+      if received { app.workspace?.operations[0].state = .applied }
+      let window = try hostFeature(
+        ReportView(target: "photo", subject: "Photo report", report: report),
+        app: app,
+        router: SceneRouter()
+      )
+      defer { window.isHidden = true }
+      XCTAssertEqual(report.received(in: app.workspace), received)
+      XCTAssertEqual(app.workspace?.operations.map(\.id), [original.id])
+    }
+  }
+}

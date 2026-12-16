@@ -5,16 +5,20 @@ import PinVoyagerDomain
 import SwiftUI
 import UniformTypeIdentifiers
 
-private struct SelectedPhotoFile: Transferable {
+struct SelectedPhotoFile: Transferable {
   let url: URL
 
   static var transferRepresentation: some TransferRepresentation {
     FileRepresentation(importedContentType: .image) { received in
-      let destination = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        .appendingPathExtension(received.file.pathExtension)
-      try FileManager.default.copyItem(at: received.file, to: destination)
-      return Self(url: destination)
+      try copy(received.file)
     }
+  }
+
+  static func copy(_ file: URL) throws -> Self {
+    let destination = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+      .appendingPathExtension(file.pathExtension)
+    try FileManager.default.copyItem(at: file, to: destination)
+    return Self(url: destination)
   }
 }
 
@@ -43,31 +47,27 @@ struct PhotoImportView: View {
   private var selection: [PhotosPickerItem] = []
 
   @State
-  private var presentation: PhotoImportPresentation?
+  var batch = VoyagePhotoImport()
 
-  private var preparing: Bool { presentation?.preparing == true }
-
-  @State
-  private var publicConsent = false
-
-  @State
-  private var cellularException = false
+  private var preparing: Bool { batch.presentation?.preparing == true }
 
   @State
   private var camera = false
 
   var body: some View {
+    @Bindable
+    var batch = batch
     NavigationStack {
       List {
         Section {
           Text(voyage.fields.title).font(.headline)
           if voyage.confirmedPublished {
-            Toggle("New photos will become public as they upload", isOn: $publicConsent)
+            Toggle("New photos will become public as they upload", isOn: $batch.publicConsent)
             Text("You can make the voyage private from its review screen before adding photos.")
               .font(.footnote)
           }
           if model.workspace?.policy.wifiOnly == true {
-            Toggle("Allow cellular for this import only", isOn: $cellularException)
+            Toggle("Allow cellular for this import only", isOn: $batch.cellularException)
               .disabled(preparing)
           }
           PhotosPicker(
@@ -78,20 +78,22 @@ struct PhotoImportView: View {
             preferredItemEncoding: .current
           ) {
             Label("Choose photos", systemImage: "photo.on.rectangle.angled")
-          }.disabled(preparing || (voyage.confirmedPublished && !publicConsent))
+          }.disabled(preparing || (voyage.confirmedPublished && !batch.publicConsent))
           Button("Take photo", systemImage: "camera") { camera = true }.disabled(
-            preparing || (voyage.confirmedPublished && !publicConsent)
+            preparing || (voyage.confirmedPublished && !batch.publicConsent)
           )
         }
         if preparing {
           Section {
-            ProgressView(presentation?.progress ?? "Saving selected photographs")
+            ProgressView(batch.presentation?.progress ?? "Saving selected photographs")
             Button("Stop importing remaining photos", role: .destructive) {
-              Task { await presentation?.stop() }
+              Task { await batch.presentation?.stop() }
             }
           }
         }
-        ForEach(Array((presentation?.failures ?? []).enumerated()), id: \.offset) { _, failure in
+        ForEach(Array((batch.presentation?.failures ?? []).enumerated()), id: \.offset) {
+          _,
+          failure in
           ErrorNotice(message: failure)
         }
         Section("Saved photos") {
@@ -110,24 +112,45 @@ struct PhotoImportView: View {
       .toolbar { Button("Close") { dismiss() }.disabled(preparing) }
       .onChange(of: selection) { _, items in Task { await importSelection(items) } }
       .fullScreenCover(isPresented: $camera) {
-        CameraView(controller: model.makeCamera()) { url in try await saveImportedFile(url) }
+        CameraView(controller: model.makeCamera()) { url in
+          try await batch.saveImportedFile(url, voyage: voyage, model: model)
+        }
       }
     }.interactiveDismissDisabled(preparing)
   }
 
   private func importSelection(_ items: [PhotosPickerItem]) async {
-    guard !items.isEmpty, !preparing, let accountId = model.activeAccountId,
-      let vault = model.vault
-    else { return }
+    let sources = items.enumerated().map {
+      PickerPhotoSource(item: $0.element, filename: "Photo \($0.offset + 1)")
+    }
+    if await batch.importSelection(sources, voyage: voyage, model: model) {
+      selection = []
+      await model.sync()
+    }
+  }
+}
+
+@MainActor
+@Observable
+final class VoyagePhotoImport {
+  private(set) var presentation: PhotoImportPresentation?
+  var publicConsent = false
+  var cellularException = false
+
+  func importSelection(
+    _ sources: [any PhotoAcquiring],
+    voyage: LocalVoyage,
+    model: AppModel
+  ) async -> Bool {
+    guard !sources.isEmpty, presentation?.preparing != true,
+      let accountId = model.activeAccountId, accountId == voyage.ownerId, let vault = model.vault
+    else { return false }
     let presentation =
       self.presentation
       ?? PhotoImportPresentation(
         service: PhotoImportService(store: model.store, vault: vault)
       )
     self.presentation = presentation
-    let sources = items.enumerated().map {
-      PickerPhotoSource(item: $0.element, filename: "Photo \($0.offset + 1)")
-    }
     await presentation.importPhotos(
       sources,
       accountId: accountId,
@@ -136,13 +159,14 @@ struct PhotoImportView: View {
       publicConsent: publicConsent,
       cellularException: cellularException
     ) { await model.reloadWorkspace() }
-    selection = []
     cellularException = false
-    await model.sync()
+    return true
   }
 
-  private func saveImportedFile(_ url: URL) async throws {
-    guard let accountId = model.activeAccountId, let vault = model.vault else {
+  func saveImportedFile(_ url: URL, voyage: LocalVoyage, model: AppModel) async throws {
+    guard let accountId = model.activeAccountId, accountId == voyage.ownerId,
+      let vault = model.vault
+    else {
       throw WorkspaceError.locked
     }
     try await PhotoImportService(store: model.store, vault: vault).saveFile(
