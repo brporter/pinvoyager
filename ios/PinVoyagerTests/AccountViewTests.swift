@@ -371,3 +371,69 @@ extension AccountViewTests {
     }
   }
 }
+
+extension AccountViewTests {
+  func testSuccessfulDeletionRetryUpdatesRecoveryListAndDiscardsBothProofs() async throws {
+    let state = unlockedWorkspace()
+    let account = state.account.id
+    let record = PendingAccountDeletion(
+      id: UUID(),
+      accountId: account,
+      statusCapability: "fixture",
+      proofToken: "proof",
+      appleProofToken: "apple-proof",
+      status: .preparing,
+      expiresAt: Date().addingTimeInterval(600)
+    )
+    let prepared = response(
+      200,
+      "{\"id\":\"\(record.id)\",\"status\":\"prepared\",\"expires_at\":\"2036-01-01T00:00:00Z\"}"
+    )
+    let app = try await makeSettingsApp(state, replies: [prepared])
+    try await app.accountDeletion.recovery.save(record)
+    app.network = .wifi(constrained: false)
+    let deletion = DeletionPreparation()
+    await deletion.load(model: app)
+    XCTAssertEqual(deletion.record?.status, .preparing)
+    await deletion.retry(model: app)
+    XCTAssertFalse(deletion.performing)
+    XCTAssertNil(deletion.error)
+    let saved = try XCTUnwrap(deletion.record)
+    XCTAssertEqual(saved.status, .prepared)
+    XCTAssertEqual(saved.id, record.id)
+    XCTAssertNil(saved.proofToken)
+    XCTAssertNil(saved.appleProofToken)
+    XCTAssertEqual(app.pendingDeletions, [saved])
+    let window = try hostFeature(AccountView(), app: app, router: SceneRouter())
+    defer { window.isHidden = true }
+    XCTAssertTrue(app.signedIn)
+    XCTAssertEqual(app.activeAccountId, account)
+  }
+
+  func testProviderScreenUsesServerOptionsWithoutStartingAuthentication() async throws {
+    let bytes = try Data(
+      contentsOf: Fixtures.directory("api").appendingPathComponent("native_capabilities.json")
+    )
+    var body = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+    body["providers"] = ["apple", "google", "microsoft"]
+    let capabilities = HTTPResponse(
+      status: 200,
+      body: try JSONSerialization.data(withJSONObject: body)
+    )
+    let state = unlockedWorkspace()
+    let app = try await makeSettingsApp(state, replies: [capabilities])
+    app.network = .wifi(constrained: false)
+    let window = try hostFeature(SignInView(linking: true), app: app, router: SceneRouter())
+    defer { window.isHidden = true }
+    try await awaitFeature { app.capabilityChecked }
+    XCTAssertEqual(Set(app.capabilities?.providers ?? []), ["apple", "google", "microsoft"])
+    XCTAssertEqual(app.capabilities?.nativeAppleAuthentication, false)
+    let attempt = AccountAuthentication(model: app, window: WindowContext(), presentation: nil)
+    XCTAssertFalse(attempt.presentation.busy)
+    XCTAssertNil(attempt.presentation.error)
+    let credential = try await app.credentials.read(accountId: state.account.id)
+    XCTAssertEqual(credential?.token, "fixture")
+    XCTAssertTrue(app.identities.isEmpty)
+    XCTAssertNil(app.error)
+  }
+}

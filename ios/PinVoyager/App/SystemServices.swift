@@ -89,17 +89,21 @@ final class SystemTransferDriver: NSObject, TransferDriver {
     configuration.allowsConstrainedNetworkAccess = policy.allowsConstrained
     configuration.timeoutIntervalForResource = 7 * 24 * 60 * 60
     configuration.timeoutIntervalForRequest = 15 * 60
-    let delegate = TransferDelegate(
-      evidence: evidence,
-      completed: { [weak self] descriptor in self?.completed(descriptor, identifier: identifier) },
-      finished: { [weak self] in self?.finished(identifier) }
-    )
+    let delegate = transferDelegate(identifier)
     let queue = OperationQueue()
     queue.maxConcurrentOperationCount = 1
     queue.name = "com.pinvoyager.transfer-events"
     let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: queue)
     sessions[identifier] = session
     return session
+  }
+
+  func transferDelegate(_ identifier: String) -> TransferDelegate {
+    TransferDelegate(
+      evidence: evidence,
+      completed: { [weak self] descriptor in self?.completed(descriptor, identifier: identifier) },
+      finished: { [weak self] in self?.finished(identifier) }
+    )
   }
 
   func tasks(sessionIdentifier: String) async -> [SystemTransfer] {
@@ -355,19 +359,27 @@ final class TransferDelegate: NSObject, URLSessionDataDelegate, @unchecked Senda
   }
 }
 
+protocol PreparationTask: AnyObject, Sendable {
+  var expirationHandler: (() -> Void)? { get set }
+  func setTaskCompleted(success: Bool)
+}
+
+extension BGTask: PreparationTask {}
+
 @MainActor
 final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
-  var bootstrap: AppBootstrap { .shared }
+  var bootstrap = AppBootstrap.shared
 
   func application(
     _ application: UIApplication,
     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
   ) -> Bool {
     UNUserNotificationCenter.current().delegate = self
-    BGTaskScheduler.shared.register(forTaskWithIdentifier: "com.pinvoyager.app.sync", using: nil) {
-      [weak self] task in
-      Task { @MainActor in self?.process(task) }
-    }
+    BGTaskScheduler.shared.register(
+      forTaskWithIdentifier: "com.pinvoyager.app.sync",
+      using: nil,
+      launchHandler: preparationHandler
+    )
     return true
   }
 
@@ -404,16 +416,29 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
   }
 
   func schedulePreparation() {
-    guard bootstrap.model?.workspace?.policy.backgroundPreparation == true else { return }
+    schedulePreparation(
+      policy: bootstrap.model?.workspace?.policy,
+      submit: BGTaskScheduler.shared.submit
+    )
+  }
+
+  func schedulePreparation(policy: SyncPolicy?, submit: (BGProcessingTaskRequest) throws -> Void) {
+    guard policy?.backgroundPreparation == true else { return }
     let request = BGProcessingTaskRequest(identifier: "com.pinvoyager.app.sync")
     request.requiresNetworkConnectivity = true
     request.requiresExternalPower = false
-    do { try BGTaskScheduler.shared.submit(request) } catch {
+    do { try submit(request) } catch {
       // Foreground and URLSession reconciliation remain available when iOS declines scheduling.
     }
   }
 
-  private func process(_ task: BGTask) {
+  nonisolated var preparationHandler: (any PreparationTask) -> Void {
+    { [weak self] task in
+      Task { @MainActor in self?.process(task) }
+    }
+  }
+
+  private func process(_ task: any PreparationTask) {
     let work = Task {
       await bootstrap.start()
       await bootstrap.model?.sync()

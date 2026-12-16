@@ -8,6 +8,7 @@ final class GalleryNavigation {
   private(set) var ids: [UUID]
   private(set) var selectedId: UUID?
   var zoomed = false
+  var showingInformation = false
 
   var index: Int { ids.firstIndex { $0 == selectedId } ?? 0 }
 
@@ -66,12 +67,10 @@ struct PhotoGallery<ImageContent: View, Thumbnail: View, Information: View>: Vie
   @State
   private var navigation: GalleryNavigation
 
-  @State
-  private var info = false
-
   init(
     ids: [UUID],
     selectedId: UUID?,
+    navigation: GalleryNavigation? = nil,
     report: ((UUID) -> Void)? = nil,
     @ViewBuilder image: @escaping (UUID, Bool, Binding<Bool>) -> ImageContent,
     @ViewBuilder thumbnail: @escaping (UUID) -> Thumbnail,
@@ -86,10 +85,14 @@ struct PhotoGallery<ImageContent: View, Thumbnail: View, Information: View>: Vie
     self.showOnMap = showOnMap
     self.canShowOnMap = canShowOnMap
     self.report = report
-    _navigation = State(initialValue: GalleryNavigation(ids: ids, selectedId: selectedId))
+    _navigation = State(
+      initialValue: navigation ?? GalleryNavigation(ids: ids, selectedId: selectedId)
+    )
   }
 
   var body: some View {
+    @Bindable
+    var navigation = navigation
     NavigationStack {
       ScrollView(.horizontal) {
         LazyHStack(spacing: 0) {
@@ -114,7 +117,8 @@ struct PhotoGallery<ImageContent: View, Thumbnail: View, Information: View>: Vie
       .toolbar {
         ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } }
         ToolbarItem(placement: .primaryAction) {
-          Button("Info", systemImage: "info.circle") { info = true }.disabled(ids.isEmpty)
+          Button("Info", systemImage: "info.circle") { navigation.showingInformation = true }
+            .disabled(ids.isEmpty)
         }
         ToolbarItemGroup(placement: .bottomBar) {
           Button("Previous", systemImage: "chevron.left") { navigation.move(-1) }.disabled(
@@ -126,26 +130,28 @@ struct PhotoGallery<ImageContent: View, Thumbnail: View, Information: View>: Vie
           )
         }
       }
-      .sheet(isPresented: $info) {
+      .sheet(isPresented: $navigation.showingInformation) {
         if let id = navigation.selectedId {
           NavigationStack {
             Form {
               information(id)
               if canShowOnMap(id), let showOnMap {
                 Button("Show on map") {
-                  info = false
+                  navigation.showingInformation = false
                   showOnMap(id)
                   dismiss()
                 }
               }
               if let report {
                 Button("Report photo") {
-                  info = false
+                  navigation.showingInformation = false
                   report(id)
                   dismiss()
                 }
               }
-            }.navigationTitle("Photo information").toolbar { Button("Done") { info = false } }
+            }.navigationTitle("Photo information").toolbar {
+              Button("Done") { navigation.showingInformation = false }
+            }
           }.presentationDetents([.medium, .large])
         }
       }
@@ -190,6 +196,7 @@ struct OwnerGallery: View {
   let voyageId: UUID
   let selectedId: UUID
   var members: Set<UUID>?
+  var navigation: GalleryNavigation?
   var showOnMap: ((UUID) -> Void)?
 
   private var photos: [LocalPhoto] {
@@ -197,7 +204,10 @@ struct OwnerGallery: View {
   }
 
   var body: some View {
-    PhotoGallery(ids: photos.map(\.id), selectedId: selectedId) { id, selected, zoomed in
+    PhotoGallery(ids: photos.map(\.id), selectedId: selectedId, navigation: navigation) {
+      id,
+      selected,
+      zoomed in
       if let photo = photos.first(where: { $0.id == id }) {
         VStack {
           if let remote = photo.serverId, photo.source == nil, photo.offlineCopy == nil {

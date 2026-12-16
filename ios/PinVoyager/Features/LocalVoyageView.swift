@@ -184,12 +184,7 @@ struct LocalVoyageView: View {
         id: LocalRefreshRequest(voyageId: id, access: model.publicAccess, active: phase == .active)
       ) {
         guard !AppBootstrap.isUITesting, phase == .active else { return }
-        try? await ForegroundPolling.observe { () -> [String]? in
-          guard !model.offline, model.signedIn, phase == .active else { return nil }
-          await model.sync()
-          await model.refreshVoyage(id)
-          return actions.pollingState(id, workspace: model.workspace)
-        }
+        await actions.observe(id, model: model) { phase == .active }
       }
       .onChange(of: router.ownerAction, initial: true) { _, action in
         switch action {
@@ -272,7 +267,7 @@ struct PublicationReview: View {
   private var accepted = false
 
   @State
-  private var queued = false
+  var queued = false
 
   var body: some View {
     NavigationStack {
@@ -362,6 +357,15 @@ final class VoyageOwnerActions {
           coordinate: privateLocations ? $0 : voyage.fields.granularity.apply($0)
         )
       }
+    }
+  }
+
+  func observe(_ id: UUID, model: AppModel, isActive: () -> Bool) async {
+    try? await ForegroundPolling.observe { () -> [String]? in
+      guard !model.offline, model.signedIn, isActive() else { return nil }
+      await model.sync()
+      await model.refreshVoyage(id)
+      return pollingState(id, workspace: model.workspace)
     }
   }
 

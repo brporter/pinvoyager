@@ -175,11 +175,7 @@ struct RemoteVoyageView: View {
       )
     }
     .sheet(isPresented: $content.reporting, onDismiss: router.sheetDismissed) {
-      ReportView(
-        target: content.reportingPhoto.map { "photo:\($0)" } ?? "voyage:\(id)",
-        subject: content.reportingPhoto == nil
-          ? voyage?.title : "Photograph in \(voyage?.title ?? "this voyage")"
-      )
+      ReportView(voyageId: id, title: voyage?.title, photoId: content.reportingPhoto)
     }
   }
 }
@@ -371,10 +367,7 @@ struct ProfileView: View {
       }
       .sheet(isPresented: $reporting, onDismiss: router.sheetDismissed) {
         if let profile = presentation?.profile {
-          ReportView(
-            target: "user:\(profile.user.id)",
-            subject: profile.user.displayName ?? "Traveler"
-          )
+          ReportView(traveler: profile.user)
         }
       }
   }
@@ -382,6 +375,20 @@ struct ProfileView: View {
   private func load(refresh: Bool) async {
     await presentation?.load(refresh: refresh, access: model.publicAccess) {
       $0 == model.publicAccess
+    }
+  }
+}
+
+extension ReportView {
+  init(traveler: UserProfile) {
+    self.init(target: "user:\(traveler.id)", subject: traveler.displayName ?? "Traveler")
+  }
+
+  init(voyageId: UUID, title: String?, photoId: UUID?) {
+    if let photoId {
+      self.init(target: "photo:\(photoId)", subject: "Photograph in \(title ?? "this voyage")")
+    } else {
+      self.init(target: "voyage:\(voyageId)", subject: title)
     }
   }
 }
@@ -397,6 +404,10 @@ struct GallerySelection: Identifiable {
     self.photos = photos
     self.selectedId = selectedId
     self.members = members
+  }
+
+  func photo(_ id: UUID) -> RemotePhoto? {
+    photos.first { $0.id == id }
   }
 }
 
@@ -414,7 +425,7 @@ struct RemoteGallery: View {
   var body: some View {
     PhotoGallery(ids: selection.photos.map(\.id), selectedId: selection.selectedId, report: report)
     { id, selected, zoomed in
-      if let photo = selection.photos.first(where: { $0.id == id }) {
+      if let photo = selection.photo(id) {
         GalleryImage(
           displayPath: photo.displayUrl,
           fullPath: photo.fullUrl,
@@ -423,17 +434,17 @@ struct RemoteGallery: View {
         )
       }
     } thumbnail: { id in
-      if let photo = selection.photos.first(where: { $0.id == id }) {
+      if let photo = selection.photo(id) {
         RemoteImage(path: photo.thumbnailUrl, accountId: model.publicAccess.accountId)
       }
     } information: { id in
-      if let photo = selection.photos.first(where: { $0.id == id }) {
+      if let photo = selection.photo(id) {
         RemotePhotoInformation(photo: photo)
       }
     } showOnMap: {
       showOnMap?($0)
     } canShowOnMap: { id in
-      selection.photos.first { $0.id == id }?.coordinate != nil
+      selection.photo(id)?.coordinate != nil
     }
     .onChange(of: model.publicAccess) { dismiss() }
   }

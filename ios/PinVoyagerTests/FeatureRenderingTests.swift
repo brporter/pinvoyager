@@ -501,3 +501,67 @@ extension FeatureRenderingTests {
     XCTAssertNil(model.workspace)
   }
 }
+
+extension FeatureRenderingTests {
+  func testUnavailableDestinationRecoveryAndDiscardAreSeparateDecisions() async throws {
+    var state = workspaceWithPhotos(remote: true)
+    let voyage = try XCTUnwrap(state.voyages.first)
+    state.photos.removeAll()
+    var operation = OutboxOperation(
+      accountId: state.account.id,
+      generation: state.account.generation,
+      voyageId: voyage.id,
+      kind: .edit(voyage.fields)
+    )
+    operation.state = .conflict
+    state.operations = [operation]
+    let folder = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let app = try await makeSettingsApp(
+      state,
+      vault: try FileVault(root: folder),
+      replies: [response(404, "{}")]
+    )
+    let session = ResolutionSession()
+    app.network = .wifi(constrained: false)
+    await session.load(model: app, operation: operation)
+    XCTAssertTrue(session.unavailable)
+    render(ConflictResolutionView(operation: operation, session: session), model: app)
+    XCTAssertEqual(app.localVoyages.count, 1)
+    app.network = .offline
+    var dismissed = false
+    await session.recover(model: app, operation: operation) { dismissed = true }?.value
+    XCTAssertTrue(dismissed)
+    XCTAssertNil(session.error)
+    let copy = try XCTUnwrap(app.localVoyages.first { $0.id != voyage.id })
+    XCTAssertNil(copy.serverId)
+    XCTAssertFalse(copy.confirmedPublished)
+    XCTAssertEqual(copy.fields, voyage.fields)
+    XCTAssertEqual(app.workspace?.operations.first { $0.id == operation.id }?.state, .conflict)
+    dismissed = false
+    await session.discard(model: app, operation: operation) { dismissed = true }?.value
+    XCTAssertTrue(dismissed)
+    XCTAssertNil(session.error)
+    XCTAssertEqual(app.localVoyages.map(\.id), [copy.id])
+    XCTAssertEqual(app.workspace?.operations.first { $0.id == operation.id }?.state, .canceled)
+  }
+
+  func testRetainedPhotoUsesNewUploadIdentity() async throws {
+    let state = workspaceWithPhotos(remote: true)
+    let original = try XCTUnwrap(state.photos.first)
+    let app = try await makeSettingsApp(state)
+    let session = ResolutionSession()
+    let missing = LocalPhoto(voyageId: original.voyageId, filename: "missing.jpg")
+    await session.addAgain(missing, model: app, publicConsent: false)?.value
+    XCTAssertNotNil(session.error)
+    XCTAssertTrue(session.draft.combined.isEmpty)
+    session.error = nil
+    await session.addAgain(original, model: app, publicConsent: false)?.value
+    XCTAssertNil(session.error)
+    XCTAssertTrue(session.draft.readded.contains(original.id))
+    let copy = try XCTUnwrap(app.workspace?.photos.first { $0.serverId == nil })
+    XCTAssertNotEqual(copy.uploadKey, original.uploadKey)
+    XCTAssertEqual(copy.source, original.source)
+    XCTAssertEqual(session.draft.combined, [.local(copy.id)])
+  }
+}

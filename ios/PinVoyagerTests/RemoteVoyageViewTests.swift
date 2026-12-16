@@ -165,3 +165,282 @@ final class RemoteVoyageViewTests: XCTestCase {
     }
   }
 }
+
+extension RemoteVoyageViewTests {
+  private func imageReply(width: Int) -> HTTPResponse {
+    let format = UIGraphicsImageRendererFormat()
+    format.scale = 1
+    let size = CGSize(width: width, height: 16)
+    let png = UIGraphicsImageRenderer(size: size, format: format).pngData { drawing in
+      UIColor.systemTeal.setFill()
+      drawing.fill(CGRect(origin: .zero, size: size))
+    }
+    return HTTPResponse(status: 200, body: png)
+  }
+
+  private func guestApp(_ transport: StubHTTP) throws -> AppModel {
+    let credentials = TestCredentials()
+    return AppModel(
+      store: try CoreDataWorkspaceStore(url: nil),
+      client: APIClient(origin: try testOrigin(), transport: transport, credentials: credentials),
+      credentials: credentials
+    )
+  }
+
+  private func photoScroll(in root: UIView) -> UIScrollView? {
+    if let scroll = root as? UIScrollView, scroll.delegate is ZoomablePhoto.Coordinator {
+      return scroll
+    }
+    for child in root.subviews {
+      if let found = photoScroll(in: child) { return found }
+    }
+    return nil
+  }
+
+  func testGalleryRequestsFullResolutionOnlyOnZoomAndHidesItOffline() async throws {
+    let transport = StubHTTP([imageReply(width: 24), imageReply(width: 48)])
+    let app = try guestApp(transport)
+    let base = "/api/photos/\(UUID())"
+    let window = try hostFeature(
+      GalleryImage(displayPath: base + "/display", fullPath: base + "/full"),
+      app: app,
+      router: SceneRouter()
+    )
+    defer { window.isHidden = true }
+    try await awaitFeature { self.photoScroll(in: window) != nil }
+    let scroll = try XCTUnwrap(photoScroll(in: window))
+    let coordinator = try XCTUnwrap(scroll.delegate as? ZoomablePhoto.Coordinator)
+    XCTAssertEqual(coordinator.imageView?.image?.cgImage?.width, 24)
+    let initial = await transport.requests
+    XCTAssertEqual(initial.compactMap { $0.url?.path }, [base + "/display"])
+    scroll.layoutIfNeeded()
+    scroll.setZoomScale(2, animated: false)
+    coordinator.scrollViewDidZoom(scroll)
+    try await awaitFeature { coordinator.imageView?.image?.cgImage?.width == 48 }
+    coordinator.scrollViewDidZoom(scroll)
+    let requests = await transport.requests
+    XCTAssertEqual(requests.compactMap { $0.url?.path }, [base + "/display", base + "/full"])
+    app.network = .offline
+    try await awaitFeature { self.photoScroll(in: window) == nil }
+    XCTAssertNil(app.error)
+  }
+
+  func testGalleryRecoversFromUnavailableOrCorruptPreviewWhenReopened() async throws {
+    let base = "/api/photos/\(UUID())"
+    for unavailable in [response(403, "{}"), response(200, "invalid")] {
+      let transport = StubHTTP([unavailable, imageReply(width: 16)])
+      let app = try guestApp(transport)
+      let window = try hostFeature(
+        GalleryImage(displayPath: base + "/display", fullPath: base + "/full"),
+        app: app,
+        router: SceneRouter()
+      )
+      defer { window.isHidden = true }
+      try await awaitFeature { await transport.requests.count == 1 }
+      XCTAssertNil(photoScroll(in: window))
+      window.rootViewController = nil
+      let reopened = try hostFeature(
+        GalleryImage(displayPath: base + "/display", fullPath: base + "/full"),
+        app: app,
+        router: SceneRouter()
+      )
+      defer { reopened.isHidden = true }
+      try await awaitFeature { self.photoScroll(in: reopened) != nil }
+      let requests = await transport.requests
+      XCTAssertEqual(requests.compactMap { $0.url?.path }, [base + "/display", base + "/display"])
+    }
+  }
+
+  func testRemoteGalleryDisplaysSelectedPhotoAndCannotKeepItAfterAccessChanges() async throws {
+    let voyage = try APIJSON.decoder().decode(RemoteVoyage.self, from: reply().body)
+    let photo = try XCTUnwrap(voyage.photos.first { $0.coordinate != nil })
+    let transport = StubHTTP(Array(repeating: imageReply(width: 24), count: 8))
+    let app = try guestApp(transport)
+    let selection = GallerySelection(photos: [photo], selectedId: photo.id)
+    let gallery = RemoteGallery(selection: selection)
+    let window = try hostFeature(gallery, app: app, router: SceneRouter())
+    defer { window.isHidden = true }
+    try await awaitFeature { self.photoScroll(in: window) != nil }
+    let scroll = try XCTUnwrap(photoScroll(in: window))
+    scroll.layoutIfNeeded()
+    scroll.setZoomScale(2, animated: false)
+    scroll.delegate?.scrollViewDidZoom?(scroll)
+    try await awaitFeature { await transport.requests.contains { $0.url?.path == photo.fullUrl } }
+    let requests = await transport.requests
+    XCTAssertTrue(requests.contains { $0.url?.path == photo.displayUrl })
+    XCTAssertTrue(
+      requests.allSatisfy { $0.url?.path.contains(photo.id.uuidString.lowercased()) == true }
+    )
+    app.network = .offline
+    try await awaitFeature { self.photoScroll(in: window) == nil }
+  }
+
+  func testBlockedTravelerDetailsNeverRequestPhotographs() async throws {
+    let data = try reply()
+    let voyage = try APIJSON.decoder().decode(RemoteVoyage.self, from: data.body)
+    let transport = StubHTTP([data])
+    let app = try guestApp(transport)
+    var state = unlockedWorkspace()
+    state.blockedAccounts = [voyage.ownerId]
+    app.workspace = state
+    let content = RemoteVoyagePresentation()
+    let window = try hostFeature(
+      RemoteVoyageView(id: voyage.id, presentation: content).environment(\.scenePhase, .active),
+      app: app,
+      router: SceneRouter()
+    )
+    defer { window.isHidden = true }
+    try await awaitFeature { content.voyage != nil }
+    window.layoutIfNeeded()
+    let requests = await transport.requests
+    XCTAssertEqual(requests.count, 1)
+    XCTAssertTrue(app.publicAccess.blocked.contains(voyage.ownerId))
+    XCTAssertNil(content.gallery)
+  }
+}
+
+extension RemoteVoyageViewTests {
+  func testVoyageHandsPhotoReportToSheetAfterGalleryDismisses() async throws {
+    let data = try reply()
+    let voyage = try APIJSON.decoder().decode(RemoteVoyage.self, from: data.body)
+    let photo = try XCTUnwrap(voyage.photos.first)
+    let transport = StubHTTP([data] + Array(repeating: imageReply(width: 24), count: 12))
+    let app = try guestApp(transport)
+    let content = RemoteVoyagePresentation()
+    let window = try hostFeature(
+      RemoteVoyageView(id: voyage.id, presentation: content).environment(\.scenePhase, .active),
+      app: app,
+      router: SceneRouter()
+    )
+    defer { window.isHidden = true }
+    let root = try XCTUnwrap(window.rootViewController)
+    try await awaitFeature { content.voyage != nil }
+    content.openCluster([photo.id], in: voyage)
+    try await awaitFeature {
+      guard let gallery = root.presentedViewController, !gallery.isBeingPresented else {
+        return false
+      }
+      return self.photoScroll(in: gallery.view) != nil
+    }
+    let gallery = try XCTUnwrap(root.presentedViewController)
+    content.reportPhoto(photo.id)
+    XCTAssertFalse(content.reporting)
+    content.gallery = nil
+    try await awaitFeature {
+      guard let sheet = root.presentedViewController else { return false }
+      return sheet !== gallery && !sheet.isBeingPresented && content.reporting
+    }
+    XCTAssertEqual(content.reportingPhoto, photo.id)
+    XCTAssertFalse(content.reportAfterGallery)
+    XCTAssertNil(content.gallery)
+    content.reporting = false
+    try await awaitFeature { root.presentedViewController == nil }
+  }
+
+  func testFailedPhotoVariantsDoNotRequestUnavailableThumbnails() async throws {
+    let bytes = try reply().body
+    var body = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+    var photo = try XCTUnwrap((body["photos"] as? [[String: Any]])?.first)
+    photo["variant_status"] = "failed"
+    body["photos"] = [photo]
+    body["photo_count"] = 1
+    body["placed_count"] = 0
+    body["place_count"] = 0
+    let data = HTTPResponse(status: 200, body: try JSONSerialization.data(withJSONObject: body))
+    let voyage = try APIJSON.decoder().decode(RemoteVoyage.self, from: data.body)
+    let transport = StubHTTP([data])
+    let app = try guestApp(transport)
+    let content = RemoteVoyagePresentation()
+    let window = try hostFeature(
+      RemoteVoyageView(id: voyage.id, presentation: content).environment(\.scenePhase, .active),
+      app: app,
+      router: SceneRouter()
+    )
+    defer { window.isHidden = true }
+    try await awaitFeature { content.voyage != nil }
+    XCTAssertEqual(content.mode, "Photos")
+    XCTAssertEqual(content.voyage?.photos.first?.variantStatus, .failed)
+    window.layoutIfNeeded()
+    let requests = await transport.requests
+    XCTAssertEqual(requests.count, 1)
+    XCTAssertNil(content.error)
+  }
+
+  func testRetryAfterDeniedVoyageDoesNotReusePreviousResult() async throws {
+    let data = try reply()
+    let voyage = try APIJSON.decoder().decode(RemoteVoyage.self, from: data.body)
+    let app = try await makeSettingsApp(unlockedWorkspace(), replies: [response(404, "{}"), data])
+    app.network = .wifi(constrained: false)
+    let content = RemoteVoyagePresentation()
+    let window = try hostFeature(
+      RemoteVoyageView(id: voyage.id, presentation: content).environment(\.scenePhase, .active),
+      app: app,
+      router: SceneRouter()
+    )
+    defer { window.isHidden = true }
+    try await awaitFeature { content.error != nil }
+    XCTAssertNil(content.voyage)
+    XCTAssertNil(content.loadedAccess)
+    await content.load(id: voyage.id, model: app)
+    XCTAssertEqual(content.voyage?.id, voyage.id)
+    XCTAssertEqual(content.loadedAccess, app.publicAccess)
+    XCTAssertNil(content.error)
+  }
+
+  func testEmptyOwnProfileAndBlockedTravelerDoNotLoadCoverPhotos() async throws {
+    for blocked in [false, true] {
+      let data = try reply("public_profile")
+      let page = try APIJSON.decoder().decode(PublicProfile.self, from: data.body)
+      let transport = StubHTTP([
+        blocked ? data : response(200, "{\"user\":{\"id\":\"\(page.user.id)\"},\"voyages\":[]}")
+      ])
+      let app = try guestApp(transport)
+      var state = unlockedWorkspace()
+      if blocked {
+        state.blockedAccounts = [page.user.id]
+      } else {
+        state = Workspace(account: LocalAccount(profile: page.user))
+        app.activeAccountId = page.user.id
+        try await app.credentials.save(SessionCredential(accountId: page.user.id, token: "fixture"))
+      }
+      app.workspace = state
+      let profile = ProfilePresentation(identifier: "fixture-owner", client: app.client)
+      let window = try hostFeature(
+        ProfileView(identifier: "fixture-owner", presentation: profile),
+        app: app,
+        router: SceneRouter()
+      )
+      defer { window.isHidden = true }
+      try await awaitFeature { profile.profile != nil }
+      XCTAssertEqual(profile.loadedAccess, app.publicAccess)
+      XCTAssertEqual(profile.voyages.isEmpty, !blocked)
+      XCTAssertEqual(app.publicAccess.blocked.contains(page.user.id), blocked)
+      let requests = await transport.requests
+      XCTAssertEqual(requests.count, 1)
+    }
+  }
+}
+
+extension RemoteVoyageViewTests {
+  func testReportSubjectsNeverChangeTheServerTarget() throws {
+    let voyage = try APIJSON.decoder().decode(RemoteVoyage.self, from: reply().body)
+    let photo = try XCTUnwrap(voyage.photos.first)
+    let selection = GallerySelection(photos: [photo], selectedId: photo.id)
+    XCTAssertEqual(selection.photo(photo.id)?.id, photo.id)
+    XCTAssertNil(selection.photo(voyage.id))
+    let traveler = UserProfile(id: voyage.ownerId, displayName: "Display name")
+    let userReport = ReportView(traveler: traveler)
+    XCTAssertEqual(userReport.target, "user:\(traveler.id)")
+    XCTAssertEqual(userReport.subject, "Display name")
+    XCTAssertEqual(ReportView(traveler: UserProfile(id: traveler.id)).subject, "Traveler")
+    let voyageReport = ReportView(voyageId: voyage.id, title: voyage.title, photoId: nil)
+    XCTAssertEqual(voyageReport.target, "voyage:\(voyage.id)")
+    XCTAssertEqual(voyageReport.subject, voyage.title)
+    let photoReport = ReportView(voyageId: voyage.id, title: voyage.title, photoId: photo.id)
+    XCTAssertEqual(photoReport.target, "photo:\(photo.id)")
+    XCTAssertEqual(photoReport.subject, "Photograph in \(voyage.title)")
+    let removed = ReportView(voyageId: voyage.id, title: nil, photoId: photo.id)
+    XCTAssertEqual(removed.target, photoReport.target)
+    XCTAssertEqual(removed.subject, "Photograph in this voyage")
+  }
+}

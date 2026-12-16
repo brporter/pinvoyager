@@ -28,9 +28,6 @@ struct VoyageEditor: View {
   }
 
   @State
-  private var precision = false
-
-  @State
   private var closeConfirmation = false
 
   var body: some View {
@@ -68,7 +65,7 @@ struct VoyageEditor: View {
         }
         Section {
           Button {
-            precision = true
+            draft.showingPrecision = true
           } label: {
             LabeledContent("Location precision", value: draft.fields.granularity.label)
           }.accessibilityIdentifier("Location precision")
@@ -129,7 +126,7 @@ struct VoyageEditor: View {
         Button("Continue editing", role: .cancel) {}
       }
     }
-    .sheet(isPresented: $precision) {
+    .sheet(isPresented: $draft.showingPrecision) {
       PrecisionPickerView(
         initial: draft.fields.granularity,
         coordinate: voyage.flatMap { saved in
@@ -184,6 +181,7 @@ struct VoyageEditor: View {
 @Observable
 final class VoyageDraft {
   var fields = VoyageFields()
+  var showingPrecision = false
   private(set) var fieldError: String?
   private(set) var saving = false
   private var original: VoyageFields?

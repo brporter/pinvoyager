@@ -15,8 +15,12 @@ struct ConflictResolutionView: View {
   private var session: ResolutionSession
 
   init(operation: OutboxOperation, draft: ResolutionDraft = ResolutionDraft()) {
+    self.init(operation: operation, session: ResolutionSession(draft: draft))
+  }
+
+  init(operation: OutboxOperation, session: ResolutionSession) {
     self.operation = operation
-    _session = State(initialValue: ResolutionSession(draft: draft))
+    _session = State(initialValue: session)
   }
 
   @State
@@ -113,22 +117,10 @@ struct ConflictResolutionView: View {
       } else if session.unavailable {
         Section {
           Text(
-            "The destination is session.unavailable. A missing voyage may have been deleted or its access may have changed. Your saved work remains on this device."
+            "The destination is unavailable. A missing voyage may have been deleted or its access may have changed. Your saved work remains on this device."
           )
           Button("Keep as a new private voyage") {
-            if let account = model.activeAccountId, let id = voyage?.id, let vault = model.vault {
-              Task {
-                do {
-                  _ = try await DraftRecoveryService(store: model.store, vault: vault).recover(
-                    accountId: account,
-                    voyageId: id
-                  )
-                  await model.reloadWorkspace()
-                  model.scheduleSync()
-                  dismiss()
-                } catch { session.error = error.localizedDescription }
-              }
-            }
+            session.recover(model: model, operation: operation) { dismiss() }
           }
           Text(
             "Recovery includes verified available originals or processed owner downloads. Processed copies cannot restore the original file or its embedded capture metadata."
@@ -153,16 +145,7 @@ struct ConflictResolutionView: View {
       titleVisibility: .visible
     ) {
       Button("Discard files and edits", role: .destructive) {
-        guard let account = model.activeAccountId, let id = voyage?.id,
-          let discard = model.localDiscard
-        else { return }
-        Task {
-          do {
-            try await discard.discardUnavailable(accountId: account, voyageId: id)
-            await model.reloadWorkspace()
-            dismiss()
-          } catch { session.error = error.localizedDescription }
-        }
+        session.discard(model: model, operation: operation) { dismiss() }
       }
     } message: {
       Text(
@@ -252,19 +235,7 @@ struct ConflictResolutionView: View {
               session.draft.readded.contains(photo.id)
                 ? "Added with a new upload identity" : "Add again as a new photo"
             ) {
-              guard let account = model.activeAccountId else { return }
-              Task {
-                do {
-                  let id = try await model.repository.addAgain(
-                    accountId: account,
-                    photoId: photo.id,
-                    publicConsent: publicConsent
-                  )
-                  session.draft.combined.append(.local(id))
-                  session.draft.readded.insert(photo.id)
-                  await model.reloadWorkspace()
-                } catch { session.error = error.localizedDescription }
-              }
+              session.addAgain(photo, model: model, publicConsent: publicConsent)
             }.disabled(
               session.draft.readded.contains(photo.id) || (review.published && !publicConsent)
             )
@@ -308,6 +279,63 @@ final class ResolutionSession {
 
   func voyage(_ model: AppModel, _ operation: OutboxOperation) -> LocalVoyage? {
     model.workspace?.voyages.first { $0.id == operation.voyageId }
+  }
+
+  @discardableResult
+  func addAgain(_ photo: LocalPhoto, model: AppModel, publicConsent: Bool) -> Task<Void, Never>? {
+    guard let account = model.activeAccountId else { return nil }
+    return Task {
+      do {
+        let id = try await model.repository.addAgain(
+          accountId: account,
+          photoId: photo.id,
+          publicConsent: publicConsent
+        )
+        self.draft.combined.append(.local(id))
+        self.draft.readded.insert(photo.id)
+        await model.reloadWorkspace()
+      } catch { self.error = error.localizedDescription }
+    }
+  }
+
+  @discardableResult
+  func discard(
+    model: AppModel,
+    operation: OutboxOperation,
+    dismiss: @escaping () -> Void
+  ) -> Task<Void, Never>? {
+    guard let account = model.activeAccountId, let id = voyage(model, operation)?.id,
+      let discard = model.localDiscard
+    else { return nil }
+    return Task {
+      do {
+        try await discard.discardUnavailable(accountId: account, voyageId: id)
+        await model.reloadWorkspace()
+        dismiss()
+      } catch { self.error = error.localizedDescription }
+    }
+  }
+
+  @discardableResult
+  func recover(
+    model: AppModel,
+    operation: OutboxOperation,
+    dismiss: @escaping () -> Void
+  ) -> Task<Void, Never>? {
+    guard let account = model.activeAccountId, let id = voyage(model, operation)?.id,
+      let vault = model.vault
+    else { return nil }
+    return Task {
+      do {
+        _ = try await DraftRecoveryService(store: model.store, vault: vault).recover(
+          accountId: account,
+          voyageId: id
+        )
+        await model.reloadWorkspace()
+        model.scheduleSync()
+        dismiss()
+      } catch { self.error = error.localizedDescription }
+    }
   }
 
   func persist(_ value: ConflictReview?, model: AppModel, operation: OutboxOperation) {

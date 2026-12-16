@@ -218,3 +218,53 @@ extension SyncViewTests {
     }
   }
 }
+
+extension SyncViewTests {
+  func testDisablingPublicationNotificationsPreservesPauseAndNetworkRules() async throws {
+    var state = unlockedWorkspace()
+    state.policy.notifyOnPublication = true
+    state.policy.uploadsPaused = true
+    let app = try await makeSettingsApp(state)
+    let toggle = app.publicationNotifications
+    XCTAssertTrue(toggle.wrappedValue)
+    let window = try hostFeature(SyncSettingsView(), app: app, router: SceneRouter())
+    defer { window.isHidden = true }
+    toggle.wrappedValue = false
+    try await awaitFeature { app.workspace?.policy.notifyOnPublication == false }
+    let saved = try await app.store.read(accountId: state.account.id)
+    XCTAssertEqual(saved.policy.notifyOnPublication, false)
+    XCTAssertTrue(saved.policy.areUploadsPaused)
+    XCTAssertEqual(saved.policy.wifiOnly, state.policy.wifiOnly)
+    XCTAssertNil(app.error)
+  }
+
+  func testPausedSyncShowsAttentionAndConflictWithoutRetryingOrResolving() async throws {
+    var state = workspaceWithPhotos(remote: true)
+    state.policy.uploadsPaused = true
+    let voyage = state.voyages[0]
+    var retry = OutboxOperation(
+      accountId: state.account.id,
+      generation: 0,
+      voyageId: voyage.id,
+      kind: .edit(voyage.fields)
+    )
+    retry.state = .attention
+    retry.attempts = 2
+    var conflict = OutboxOperation(
+      accountId: state.account.id,
+      generation: 0,
+      voyageId: voyage.id,
+      kind: .deleteVoyage
+    )
+    conflict.state = .conflict
+    state.operations = [retry, conflict]
+    let app = try await makeSettingsApp(state)
+    let window = try hostFeature(SyncView(), app: app, router: SceneRouter())
+    defer { window.isHidden = true }
+    let saved = try await app.store.read(accountId: state.account.id)
+    XCTAssertEqual(saved.operations.first { $0.id == retry.id }?.attempts, 2)
+    XCTAssertEqual(saved.operations.first { $0.id == conflict.id }?.state, .conflict)
+    XCTAssertTrue(saved.policy.areUploadsPaused)
+    XCTAssertFalse(app.syncing)
+  }
+}

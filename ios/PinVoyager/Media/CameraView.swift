@@ -7,7 +7,11 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 // AVFoundation owns synchronization; only the capture actor mutates the session.
-final class CaptureSessionBox: @unchecked Sendable { let session = AVCaptureSession() }
+final class CaptureSessionBox: @unchecked Sendable {
+  let session: AVCaptureSession
+
+  init(session: AVCaptureSession = AVCaptureSession()) { self.session = session }
+}
 
 protocol PhotoCapturing: Sendable {
   var box: CaptureSessionBox { get }
@@ -33,12 +37,13 @@ protocol CameraLocationProviding: AnyObject {
 }
 
 @MainActor
-private final class CameraLocation: NSObject, CameraLocationProviding, CLLocationManagerDelegate {
-  private let manager = CLLocationManager()
+final class CameraLocation: NSObject, CameraLocationProviding, CLLocationManagerDelegate {
+  private let manager: CLLocationManager
 
   var current: CLLocation? { manager.location }
 
-  override init() {
+  init(manager: CLLocationManager = CLLocationManager()) {
+    self.manager = manager
     super.init()
     manager.delegate = self
     manager.desiredAccuracy = kCLLocationAccuracyHundredMeters
@@ -53,10 +58,29 @@ private final class CameraLocation: NSObject, CameraLocationProviding, CLLocatio
 }
 
 actor CaptureEngine: PhotoCapturing {
-  nonisolated let box = CaptureSessionBox()
-  private let output = AVCapturePhotoOutput()
+  nonisolated let box: CaptureSessionBox
+  private let output: AVCapturePhotoOutput
+  private let makeInput: @Sendable (AVCaptureDevice.Position) throws -> AVCaptureInput
   private var delegate: StillPhotoDelegate?
   private var position = AVCaptureDevice.Position.back
+
+  init(
+    box: CaptureSessionBox = CaptureSessionBox(),
+    output: sending AVCapturePhotoOutput = AVCapturePhotoOutput(),
+    makeInput: @escaping @Sendable (AVCaptureDevice.Position) throws -> AVCaptureInput =
+      CaptureEngine.cameraInput
+  ) {
+    self.box = box
+    self.output = output
+    self.makeInput = makeInput
+  }
+
+  static func cameraInput(position: AVCaptureDevice.Position) throws -> AVCaptureInput {
+    guard
+      let camera = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: position)
+    else { throw CameraError.unavailable }
+    return try AVCaptureDeviceInput(device: camera)
+  }
 
   func configure() throws {
     let session = box.session
@@ -64,10 +88,7 @@ actor CaptureEngine: PhotoCapturing {
     defer { session.commitConfiguration() }
     session.sessionPreset = .photo
     for input in session.inputs { session.removeInput(input) }
-    guard
-      let camera = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: position)
-    else { throw CameraError.unavailable }
-    let input = try AVCaptureDeviceInput(device: camera)
+    let input = try makeInput(position)
     guard session.canAddInput(input) else { throw CameraError.unavailable }
     session.addInput(input)
     if session.outputs.isEmpty {
@@ -96,7 +117,7 @@ actor CaptureEngine: PhotoCapturing {
   }
 }
 
-private final class StillPhotoDelegate: NSObject, AVCapturePhotoCaptureDelegate, Sendable {
+final class StillPhotoDelegate: NSObject, AVCapturePhotoCaptureDelegate, Sendable {
   let completion: @Sendable (Result<Data, any Error>) -> Void
 
   init(completion: @escaping @Sendable (Result<Data, any Error>) -> Void) {
@@ -108,9 +129,13 @@ private final class StillPhotoDelegate: NSObject, AVCapturePhotoCaptureDelegate,
     didFinishProcessingPhoto photo: AVCapturePhoto,
     error: (any Error)?
   ) {
+    finish(bytes: photo.fileDataRepresentation(), error: error)
+  }
+
+  func finish(bytes: @autoclosure () -> Data?, error: (any Error)?) {
     if let error {
       completion(.failure(error))
-    } else if let bytes = photo.fileDataRepresentation() {
+    } else if let bytes = bytes() {
       completion(.success(bytes))
     } else {
       completion(.failure(CameraError.unavailable))
@@ -291,6 +316,17 @@ struct CameraView: View {
     _controller = State(initialValue: controller)
   }
 
+  var retake: () -> Void {
+    {
+      controller.photo = nil
+      controller.error = nil
+    }
+  }
+
+  var flip: () -> Void { { Task { await controller.flip() } } }
+
+  var takePhoto: () -> Void { { Task { await controller.takePhoto() } } }
+
   var body: some View {
     NavigationStack {
       VStack(spacing: 16) {
@@ -299,10 +335,7 @@ struct CameraView: View {
           Text(controller.locationIncluded ? "Location included" : "No location")
           if let error = controller.error { ErrorNotice(message: error) }
           HStack {
-            Button("Retake") {
-              controller.photo = nil
-              controller.error = nil
-            }.disabled(controller.working)
+            Button("Retake", action: retake).disabled(controller.working)
             Button("Use photo") { Task { if await controller.save(using: usePhoto) { dismiss() } } }
               .buttonStyle(.borderedProminent).disabled(controller.working)
           }.frame(minHeight: 44)
@@ -322,13 +355,11 @@ struct CameraView: View {
           ) { _, _ in controller.updateLocation() }
           Toggle("Flash", isOn: $controller.flash)
           HStack {
-            Button("Switch camera", systemImage: "arrow.triangle.2.circlepath.camera") {
-              Task { await controller.flip() }
-            }
+            Button("Switch camera", systemImage: "arrow.triangle.2.circlepath.camera", action: flip)
             Spacer()
-            Button("Take photo", systemImage: "camera.shutter.button") {
-              Task { await controller.takePhoto() }
-            }.disabled(controller.working).accessibilityIdentifier("camera.capture")
+            Button("Take photo", systemImage: "camera.shutter.button", action: takePhoto).disabled(
+              controller.working
+            ).accessibilityIdentifier("camera.capture")
           }.frame(minHeight: 64)
         }
         if controller.working {
