@@ -17,6 +17,14 @@ struct RemoteVoyageView: View {
 
   let id: UUID
 
+  init(id: UUID, initial: (voyage: RemoteVoyage, access: PublicAccess)? = nil) {
+    self.id = id
+    if let initial, initial.voyage.id == id {
+      _voyage = State(initialValue: initial.voyage)
+      _loadedAccess = State(initialValue: initial.access)
+    }
+  }
+
   @State
   private var voyage: RemoteVoyage?
 
@@ -260,6 +268,11 @@ struct ProfileView: View {
   private var router
 
   let identifier: String
+
+  init(identifier: String, presentation: ProfilePresentation? = nil) {
+    self.identifier = identifier
+    _presentation = State(initialValue: presentation)
+  }
 
   @State
   private var presentation: ProfilePresentation?

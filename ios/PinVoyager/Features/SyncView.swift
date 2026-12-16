@@ -29,15 +29,7 @@ struct SyncView: View {
               voyage.uploadsPaused == true
                 ? "Resume uploads for voyage" : "Pause uploads for voyage"
             ) {
-              Task {
-                await model.perform {
-                  try await model.repository.setUploadsPaused(
-                    accountId: workspace.account.id,
-                    voyageId: voyageId,
-                    paused: voyage.uploadsPaused != true
-                  )
-                }
-              }
+              Task { await model.toggleVoyageUploads(voyage, accountId: workspace.account.id) }
             }
             if voyage.uploadsPaused == true {
               Text(
@@ -96,13 +88,10 @@ struct SyncView: View {
             if intent.status == .queued || intent.isArmed {
               Button("Cancel publication", role: .destructive) {
                 Task {
-                  await model.perform {
-                    try await model.repository.cancelPublication(
-                      accountId: workspace.account.id,
-                      intentId: intent.id
-                    )
-                  }
-                  await model.sync()
+                  await model.cancelSyncPublication(
+                    accountId: workspace.account.id,
+                    intentId: intent.id
+                  )
                 }
               }
             }
@@ -155,15 +144,7 @@ struct SyncView: View {
       }
       if operation.state == .attention {
         Button("Retry") {
-          Task {
-            await model.perform {
-              try await model.repository.retry(
-                accountId: accountId,
-                operationId: operation.id
-              )
-            }
-            await model.sync()
-          }
+          Task { await model.retrySyncOperation(accountId: accountId, operationId: operation.id) }
         }.accessibilityIdentifier("sync.retry.\(operation.id)")
       }
       if operation.state == .conflict {
@@ -359,20 +340,15 @@ struct ReportView: View {
   private var details = ""
 
   @State
-  private var queued = false
+  private var report = ReportSubmission()
 
-  @State
-  private var operationId: UUID?
-
-  private var received: Bool {
-    model.workspace?.operations.first { $0.id == operationId }?.state == .applied
-  }
+  private var received: Bool { report.received(in: model.workspace) }
 
   var body: some View {
     NavigationStack {
       Form {
         if let subject { Section { Text(subject).font(.headline) } }
-        if queued {
+        if report.queued {
           Label(
             received ? "Report received" : "Waiting to send",
             systemImage: received ? "checkmark.circle" : "clock"
@@ -394,19 +370,15 @@ struct ReportView: View {
           if let id = model.activeAccountId {
             Button("Submit report") {
               Task {
-                do {
-                  operationId = try await model.repository.report(
-                    accountId: id,
-                    target: target,
-                    reason: reason,
-                    details: details
-                  )
-                  queued = true
-                  await model.reloadWorkspace()
-                  await model.sync()
-                } catch { model.error = error.localizedDescription }
+                await report.submit(
+                  model: model,
+                  accountId: id,
+                  target: target,
+                  reason: reason,
+                  details: details
+                )
               }
-            }.disabled(details.unicodeScalars.count > 2_000)
+            }.disabled(report.submitting || details.unicodeScalars.count > 2_000)
           } else {
             Button("Sign in to submit") {
               router.signInAfterDismiss = true
@@ -415,8 +387,66 @@ struct ReportView: View {
           }
         }
       }.navigationTitle("Report content").toolbar {
-        Button(queued ? "Done" : "Cancel") { dismiss() }
+        Button(report.queued ? "Done" : "Cancel") { dismiss() }
       }
     }
+  }
+}
+
+extension AppModel {
+  func toggleVoyageUploads(_ voyage: LocalVoyage, accountId: UUID) async {
+    await perform {
+      try await repository.setUploadsPaused(
+        accountId: accountId,
+        voyageId: voyage.id,
+        paused: voyage.uploadsPaused != true
+      )
+    }
+  }
+
+  func cancelSyncPublication(accountId: UUID, intentId: UUID) async {
+    await perform {
+      try await repository.cancelPublication(accountId: accountId, intentId: intentId)
+    }
+    await sync()
+  }
+
+  func retrySyncOperation(accountId: UUID, operationId: UUID) async {
+    await perform { try await repository.retry(accountId: accountId, operationId: operationId) }
+    await sync()
+  }
+}
+
+@MainActor
+@Observable
+final class ReportSubmission {
+  private var operationId: UUID?
+  private(set) var submitting = false
+  var queued: Bool { operationId != nil }
+
+  func received(in workspace: Workspace?) -> Bool {
+    workspace?.operations.first { $0.id == operationId }?.state == .applied
+  }
+
+  func submit(
+    model: AppModel,
+    accountId: UUID,
+    target: String,
+    reason: String,
+    details: String
+  ) async {
+    guard !submitting, !queued else { return }
+    submitting = true
+    defer { submitting = false }
+    do {
+      operationId = try await model.repository.report(
+        accountId: accountId,
+        target: target,
+        reason: reason,
+        details: details
+      )
+      await model.reloadWorkspace()
+      await model.sync()
+    } catch { model.error = error.localizedDescription }
   }
 }

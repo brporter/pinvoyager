@@ -252,10 +252,7 @@ struct DisplayNameView: View {
   private var value = ""
 
   @State
-  private var error: String?
-
-  @State
-  private var saving = false
+  private var editor = DisplayNameEditor()
 
   var body: some View {
     Form {
@@ -271,8 +268,10 @@ struct DisplayNameView: View {
             .enabled
           )
         }
-        if let error { ErrorNotice(message: error) }
-        Button(initialSetup ? "Continue" : "Save") { save() }.disabled(model.offline || saving)
+        if let error = editor.error { ErrorNotice(message: error) }
+        Button(initialSetup ? "Continue" : "Save") {
+          Task { if await editor.save(value, model: model) { dismiss() } }
+        }.disabled(model.offline || editor.saving)
       }
     }.navigationTitle(initialSetup ? "Choose your display name" : "Display name")
       .toolbar { if initialSetup { Button("Continue browsing") { dismiss() } } }
@@ -280,18 +279,26 @@ struct DisplayNameView: View {
         value = model.workspace?.account.profile.displayName ?? ""
       }
   }
+}
 
-  private func save() {
+@MainActor
+@Observable
+final class DisplayNameEditor {
+  private(set) var saving = false
+  private(set) var error: String?
+
+  func save(_ value: String, model: AppModel) async -> Bool {
+    guard !saving else { return false }
     saving = true
-    Task {
-      do {
-        try await model.saveDisplayName(value)
-        dismiss()
-      } catch let error as APIError where error.status == 409 {
-        self.error = "That name is unavailable."
-      } catch { self.error = error.localizedDescription }
-      saving = false
-    }
+    error = nil
+    defer { saving = false }
+    do {
+      try await model.saveDisplayName(value)
+      return true
+    } catch let error as APIError where error.status == 409 {
+      self.error = "That name is unavailable."
+    } catch { self.error = error.localizedDescription }
+    return false
   }
 }
 
@@ -335,16 +342,7 @@ struct BlockedAccountsView: View {
           Spacer()
           Button("Unblock") {
             if let accountId = model.activeAccountId {
-              Task {
-                await model.perform {
-                  try await model.repository.setBlocked(
-                    accountId: accountId,
-                    userId: id,
-                    blocked: false
-                  )
-                }
-                await model.sync()
-              }
+              Task { await model.unblockTraveler(id, accountId: accountId) }
             }
           }.disabled(model.offline)
         }
@@ -364,18 +362,14 @@ struct DeleteAccountView: View {
   private var presentation: AuthenticationPresentation?
 
   @State
-  private var performing = false
+  private var deletion = DeletionPreparation()
 
-  private var busy: Bool { performing || presentation?.busy == true }
-
-  @State
-  private var error: String?
+  private var busy: Bool { deletion.performing || presentation?.busy == true }
 
   @State
   private var confirming = false
 
-  @State
-  private var prepared: PendingAccountDeletion?
+  private var prepared: PendingAccountDeletion? { deletion.record }
 
   var body: some View {
     Form {
@@ -394,12 +388,13 @@ struct DeleteAccountView: View {
           NavigationLink("Check pending deletion", value: SceneDestination.deletionRecovery)
         } else if let prepared, prepared.status == .preparing, prepared.expiresAt > Date() {
           Text(prepared.status.message)
-          Button("Retry preparation") { Task { await retryPreparation() } }.disabled(
+          Button("Retry preparation") { Task { await deletion.retry(model: model) } }.disabled(
             busy || model.offline
           )
-          Button("Check preparation status") { Task { await checkPreparation() } }.disabled(
-            busy || model.offline
-          )
+          Button("Check preparation status") { Task { await deletion.refresh(model: model) } }
+            .disabled(
+              busy || model.offline
+            )
         } else if let prepared, prepared.expiresAt > Date(), prepared.status == .prepared {
           Text("Your account is ready for deletion. It has not been deleted yet.")
           Button("Confirm account deletion", role: .destructive) { confirming = true }.disabled(
@@ -420,7 +415,7 @@ struct DeleteAccountView: View {
           }
         }
         if busy { ProgressView("Verifying account deletion") }
-        if let error = error ?? presentation?.error { ErrorNotice(message: error) }
+        if let error = deletion.error ?? presentation?.error { ErrorNotice(message: error) }
         NavigationLink("Help and contact", value: SceneDestination.help)
       }
     }.navigationTitle("Delete account")
@@ -430,43 +425,21 @@ struct DeleteAccountView: View {
         titleVisibility: .visible
       ) {
         Button("Delete my account", role: .destructive) {
-          performing = true
+          deletion.performing = true
           Task {
             await model.confirmAccountDeletion()
-            performing = false
+            deletion.performing = false
           }
         }
       } message: {
         Text("Your public voyages will be removed and all sessions revoked. This cannot be undone.")
       }
-      .task {
-        if let accountId = model.activeAccountId {
-          prepared = try? await model.accountDeletion.recovery.read(accountId: accountId)
-        }
-      }.interactiveDismissDisabled(busy)
-  }
-
-  private func retryPreparation() async {
-    guard let accountId = model.activeAccountId, !busy else { return }
-    performing = true
-    defer { performing = false }
-    do {
-      prepared = try await model.accountDeletion.retryPreparation(accountId: accountId)
-      await model.reloadDeletionRecovery()
-    } catch { self.error = error.localizedDescription }
-  }
-
-  private func checkPreparation() async {
-    guard let accountId = model.activeAccountId, !busy else { return }
-    performing = true
-    defer { performing = false }
-    await model.refreshDeletion(accountId: accountId)
-    prepared = try? await model.accountDeletion.recovery.read(accountId: accountId)
+      .task(id: model.activeAccountId) { await deletion.load(model: model) }
+      .interactiveDismissDisabled(busy)
   }
 
   private var providers: [String] {
-    let linked = model.identities.map(\.provider)
-    return linked.contains("apple") ? ["apple"] : linked
+    DeletionPreparation.providers(model.identities.map(\.provider))
   }
 
   private func authenticate(_ provider: String) {
@@ -479,13 +452,13 @@ struct DeleteAccountView: View {
         apple: SystemAppleAuthorization(anchor: { window.anchor() })
       )
     self.presentation = presentation
-    error = nil
+    deletion.error = nil
     let generation = model.workspace?.account.generation
     Task {
       _ = await presentation.reauthenticate(provider: provider, accountId: account) { proof in
         guard model.activeAccountId == account, model.workspace?.account.generation == generation
         else { throw AuthenticationError.canceled }
-        prepared = try await model.accountDeletion.prepare(
+        deletion.record = try await model.accountDeletion.prepare(
           accountId: account,
           proofToken: proof.proofToken
         )
@@ -538,5 +511,54 @@ extension AccountDeletionStatus {
     case .complete: "Account deletion is complete."
     case .expired: "Preparation expired. Authenticate again to prepare a new request."
     }
+  }
+}
+
+extension AppModel {
+  func unblockTraveler(_ id: UUID, accountId: UUID) async {
+    await perform {
+      try await repository.setBlocked(accountId: accountId, userId: id, blocked: false)
+    }
+    await sync()
+  }
+}
+
+@MainActor
+@Observable
+final class DeletionPreparation {
+  var record: PendingAccountDeletion?
+  var performing = false
+  var error: String?
+
+  static func providers(_ linked: [String]) -> [String] {
+    linked.contains("apple") ? ["apple"] : linked
+  }
+
+  func load(model: AppModel) async {
+    record = nil
+    guard let account = model.activeAccountId else { return }
+    let saved = try? await model.accountDeletion.recovery.read(accountId: account)
+    if model.activeAccountId == account { record = saved }
+  }
+
+  func retry(model: AppModel) async {
+    guard let account = model.activeAccountId, !performing else { return }
+    performing = true
+    error = nil
+    defer { performing = false }
+    do {
+      let updated = try await model.accountDeletion.retryPreparation(accountId: account)
+      if model.activeAccountId == account { record = updated }
+      await model.reloadDeletionRecovery()
+    } catch { self.error = error.localizedDescription }
+  }
+
+  func refresh(model: AppModel) async {
+    guard let account = model.activeAccountId, !performing else { return }
+    performing = true
+    error = nil
+    defer { performing = false }
+    await model.refreshDeletion(accountId: account)
+    await load(model: model)
   }
 }

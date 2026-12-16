@@ -134,3 +134,126 @@ extension FeatureRenderingTests {
     XCTAssertTrue(AccountDeletionStatus.expired.message.contains("Authenticate again"))
   }
 }
+
+extension FeatureRenderingTests {
+  private func fixture(_ name: String) throws -> Data {
+    try Data(contentsOf: Fixtures.directory("api").appendingPathComponent(name + ".json"))
+  }
+
+  func testConflictDraftRestorationAndLocalOrder() throws {
+    let model = try offlineModel()
+    var state = workspaceWithPhotos(remote: true)
+    let voyage = try XCTUnwrap(state.voyages.first)
+    let local = LocalPhoto(voyageId: voyage.id, filename: "unsubmitted.jpg")
+    state.photos.append(local)
+    let web = try XCTUnwrap(state.photos.first?.serverId)
+    let arriving = UUID()
+    var review = ConflictReview(
+      voyageId: voyage.id,
+      generation: state.account.generation,
+      mine: voyage.fields,
+      website: VoyageFields(title: "Published", description: nil),
+      revision: "8",
+      published: true,
+      websitePhotos: [arriving, web]
+    )
+    review.makePrivate = true
+    review.choices = ["title": .local, "description": .remote, "granularity": .local]
+    review.readded = [local.id]
+    model.activeAccountId = state.account.id
+    model.workspace = state
+    XCTAssertNil(ResolutionDraft().workingReview)
+    let choices: [PhotoConflictChoice?] = [
+      nil, .website, .websiteAppendingLocal,
+      .arranged([.local(local.id), .website(web), .website(arriving)]),
+    ]
+    for choice in choices {
+      review.photoChoice = choice
+      var draft = ResolutionDraft(review, photos: state.photos)
+      XCTAssertEqual(draft.workingReview, review)
+      if case .arranged(let order) = choice {
+        XCTAssertEqual(draft.combined, order)
+      } else {
+        XCTAssertEqual(draft.combined, [.website(arriving), .website(web), .local(local.id)])
+      }
+      draft.choices["title"] = .remote
+      XCTAssertEqual(draft.workingReview?.resolvedFields.title, "Published")
+      XCTAssertEqual(review.resolvedFields.title, voyage.fields.title)
+      let kind: OperationKind = choice == nil ? .unpublish : .order([web])
+      let operation = OutboxOperation(
+        accountId: state.account.id,
+        generation: state.account.generation,
+        voyageId: voyage.id,
+        kind: kind
+      )
+      render(ConflictResolutionView(operation: operation, draft: draft), model: model)
+    }
+    XCTAssertTrue(model.workspace?.operations.isEmpty == true)
+  }
+
+  func testPublicContentAndGalleryWithChangingAccess() async throws {
+    let model = try offlineModel()
+    model.network = .wifi(constrained: false)
+    let access = model.publicAccess
+    let data = try fixture("voyage_detail")
+    let voyage = try APIJSON.decoder().decode(RemoteVoyage.self, from: data)
+    let selected = try XCTUnwrap(voyage.photos.first)
+    let selection = GallerySelection(
+      photos: voyage.photos,
+      selectedId: selected.id,
+      members: [selected.id]
+    )
+    render(RemoteGallery(selection: selection), model: model)
+    XCTAssertEqual(selection.selectedId, selected.id)
+    render(RemoteVoyageView(id: voyage.id, initial: (voyage, access)), model: model)
+    let list = try fixture("voyage_list")
+    let page = try APIJSON.decoder().decode(VoyagePage.self, from: list)
+    model.discover = page.voyages
+    model.discoverCursor = "more"
+    model.discoverError = "Retry"
+    render(DiscoverView(), model: model)
+    render(VoyageCard(voyage: try XCTUnwrap(page.voyages.first)), model: model)
+    let json = try XCTUnwrap(JSONSerialization.jsonObject(with: list) as? [String: Any])
+    let profile = try JSONSerialization.data(withJSONObject: [
+      "user": ["id": voyage.ownerId.uuidString, "display_name": "traveler"],
+      "voyages": try XCTUnwrap(json["voyages"]), "next_before": "more",
+    ])
+    let presentation = ProfilePresentation(
+      identifier: "traveler",
+      client: APIClient(
+        origin: try testOrigin(),
+        transport: StubHTTP([HTTPResponse(status: 200, body: profile)]),
+        credentials: TestCredentials()
+      )
+    )
+    await presentation.load(refresh: true, access: access) { $0 == model.publicAccess }
+    XCTAssertEqual(presentation.profile?.user.id, voyage.ownerId)
+    render(ProfileView(identifier: "traveler", presentation: presentation), model: model)
+    model.network = .offline
+    XCTAssertNotEqual(presentation.loadedAccess, model.publicAccess)
+    render(RemoteVoyageView(id: voyage.id, initial: (voyage, access)), model: model)
+    render(ProfileView(identifier: "traveler", presentation: presentation), model: model)
+    XCTAssertNil(model.activeAccountId)
+  }
+
+  func testMapAndPrecisionPreviewsRequireExplicitSelection() throws {
+    let model = try offlineModel()
+    let position = Coordinate(latitude: 47.4, longitude: -122.2)
+    let pin = MapPhotoPin(id: UUID(), coordinate: position)
+    render(
+      VoyageMapView(pins: [pin], selectedPhotoId: pin.id) { _ in XCTFail("Unexpected selection") },
+      model: model
+    )
+    for choice in Granularity.allCases + [.unsupported] {
+      render(
+        PrecisionPickerView(initial: choice, coordinate: position) { _ in
+          XCTFail("A preview cannot commit location changes")
+        },
+        model: model
+      )
+      render(PrecisionPreview(granularity: choice, coordinate: nil), model: model)
+    }
+    render(BundledLegalView(id: "privacy"), model: model)
+    XCTAssertNil(model.workspace)
+  }
+}

@@ -1,0 +1,142 @@
+import PinVoyagerData
+import PinVoyagerDomain
+import SwiftUI
+import XCTest
+
+@testable import PinVoyager
+
+@MainActor
+final class SyncViewTests: XCTestCase {
+  func testRetryCancelAndPauseApplyOnlyToSelectedVoyage() async throws {
+    var state = workspaceWithPhotos(remote: true)
+    let voyage = state.voyages[0]
+    let account = state.account.id
+    let intent = try PublicationIntent.review(voyage: voyage, photos: state.photos, at: Date())
+    state.publicationIntents = [intent]
+    var operation = OutboxOperation(
+      accountId: account,
+      generation: 0,
+      voyageId: voyage.id,
+      kind: .edit(voyage.fields)
+    )
+    operation.state = .attention
+    operation.attempts = 4
+    operation.lastError = "Try again"
+    operation.requestId = "test-reference"
+    state.operations = [operation]
+    let app = try await makeSettingsApp(state)
+    await app.retrySyncOperation(accountId: account, operationId: operation.id)
+    XCTAssertEqual(app.workspace?.operations.first?.state, .waiting)
+    XCTAssertEqual(app.workspace?.operations.first?.attempts, 0)
+    XCTAssertNil(app.workspace?.operations.first?.lastError)
+    await app.toggleVoyageUploads(voyage, accountId: account)
+    XCTAssertEqual(app.workspace?.voyages.first?.uploadsPaused, true)
+    XCTAssertFalse(try XCTUnwrap(app.workspace).policy.areUploadsPaused)
+    await app.cancelSyncPublication(accountId: account, intentId: intent.id)
+    XCTAssertEqual(app.workspace?.publicationIntents.first?.status, .canceled)
+    XCTAssertNil(app.error)
+  }
+
+  func testReportWaitsForItsOwnReceiptAndCannotBeQueuedTwice() async throws {
+    let state = unlockedWorkspace()
+    let app = try await makeSettingsApp(state)
+    let report = ReportSubmission()
+    for _ in 0..<2 {
+      await report.submit(
+        model: app,
+        accountId: state.account.id,
+        target: "voyage",
+        reason: "spam",
+        details: "duplicate"
+      )
+    }
+    XCTAssertTrue(report.queued)
+    XCTAssertFalse(report.received(in: app.workspace))
+    XCTAssertEqual(app.workspace?.operations.count, 1)
+    var workspace = try XCTUnwrap(app.workspace)
+    workspace.operations[0].state = .applied
+    XCTAssertTrue(report.received(in: workspace))
+    XCTAssertFalse(report.received(in: nil))
+    XCTAssertFalse(ReportSubmission().received(in: workspace))
+  }
+
+  func testOversizedReportCanBeCorrectedWithoutCreatingAPartialOperation() async throws {
+    let state = unlockedWorkspace()
+    let app = try await makeSettingsApp(state)
+    let report = ReportSubmission()
+    await report.submit(
+      model: app,
+      accountId: state.account.id,
+      target: "voyage",
+      reason: "spam",
+      details: String(repeating: "a", count: 2001)
+    )
+    XCTAssertFalse(report.queued)
+    XCTAssertNotNil(app.error)
+    XCTAssertTrue(app.workspace?.operations.isEmpty == true)
+    await report.submit(
+      model: app,
+      accountId: state.account.id,
+      target: "voyage",
+      reason: "spam",
+      details: "edited"
+    )
+    XCTAssertTrue(report.queued)
+  }
+}
+
+extension SyncViewTests {
+  func testReviewingConflictsAndOfflineDownloadsDoesNotSubmitWork() async throws {
+    var state = workspaceWithPhotos(remote: true)
+    let account = state.account.id
+    let voyage = state.voyages[0]
+    var intent = try PublicationIntent.review(voyage: voyage, photos: state.photos, at: Date())
+    intent.serverId = UUID()
+    intent.status = .processing
+    intent.cancellationPending = true
+    state.publicationIntents = [intent]
+    state.voyages[0].uploadsPaused = true
+    state.photos[0].offlineCopy = OfflinePhotoCopy(
+      revision: "7",
+      variants: ["display": "downloads/display.webp"],
+      byteCount: 3
+    )
+    state.photos[1].serverId = nil
+    state.photos[1].importBatchId = UUID()
+    state.photos[1].transfer = .saved
+    state.blockedAccounts = [UUID(), UUID()]
+    state.account.profile.isSiteAdmin = true
+    for kind in [OperationKind.edit(voyage.fields), .deleteVoyage, .order([])] {
+      var operation = OutboxOperation(
+        accountId: account,
+        generation: 0,
+        voyageId: voyage.id,
+        kind: kind
+      )
+      operation.state = kind == .order([]) ? .attention : .conflict
+      operation.lastError = "Check the saved changes"
+      operation.requestId = "review-reference"
+      state.operations.append(operation)
+    }
+    let model = try await makeSettingsApp(state)
+    let router = SceneRouter()
+    let size = CGSize(width: 390, height: 4000)
+    for page in [
+      AnyView(SyncView()), AnyView(SyncView(voyageId: voyage.id)), AnyView(SyncSettingsView()),
+      AnyView(ManageDownloadsView()), AnyView(BlockedAccountsView()),
+      AnyView(ExportVoyagePickerView()),
+      AnyView(HelpView()), AnyView(AccountView()), AnyView(ReportView(target: "voyage")),
+    ] {
+      let content = page.environment(model).environment(router).environment(WindowContext())
+      let host = UIHostingController(rootView: content)
+      host.view.frame = CGRect(origin: .zero, size: size)
+      host.view.layoutIfNeeded()
+      XCTAssertGreaterThan(host.sizeThatFits(in: size).height, 0)
+    }
+    let saved = try await model.store.read(accountId: account)
+    XCTAssertEqual(Set(saved.operations.map(\.id)), Set(state.operations.map(\.id)))
+    XCTAssertTrue(saved.operations.allSatisfy { $0.request == nil })
+    XCTAssertEqual(saved.publicationIntents.first?.status, .processing)
+    XCTAssertFalse(router.showingSignIn)
+  }
+}

@@ -11,14 +11,13 @@ struct ConflictResolutionView: View {
 
   let operation: OutboxOperation
 
-  private enum PhotoReview: String, CaseIterable {
-    case append = "Use website order and append my new photos"
-    case arrange = "Arrange combined photos"
-    case website = "Keep website version"
-  }
-
   @State
-  private var review: ConflictReview?
+  private var draft: ResolutionDraft
+
+  init(operation: OutboxOperation, draft: ResolutionDraft = ResolutionDraft()) {
+    self.operation = operation
+    _draft = State(initialValue: draft)
+  }
 
   @State
   private var finished = false
@@ -28,15 +27,6 @@ struct ConflictResolutionView: View {
 
   @State
   private var savedLocally = false
-
-  @State
-  private var photoReview: PhotoReview?
-
-  @State
-  private var combined: [PhotoConflictItem] = []
-
-  @State
-  private var readded: Set<UUID> = []
 
   @State
   private var publicConsent = false
@@ -49,17 +39,11 @@ struct ConflictResolutionView: View {
   }
 
   @State
-  private var makePrivate: Bool?
-
-  @State
   private var persistenceTask: Task<Void, Never>?
 
   private var requiresVisibilityReview: Bool {
     if case .unpublish = operation.kind { true } else { false }
   }
-
-  @State
-  private var choices: [String: FieldResolution] = [:]
 
   @State
   private var discardConfirmation = false
@@ -76,7 +60,7 @@ struct ConflictResolutionView: View {
 
   var body: some View {
     Form {
-      if voyage != nil, let review {
+      if voyage != nil, let review = draft.review {
         Section {
           Text(
             "This voyage changed on the website. Choose which values to keep. Your saved photo files are preserved."
@@ -85,7 +69,7 @@ struct ConflictResolutionView: View {
         if requiresVisibilityReview {
           Section("Website visibility") {
             VisibilityLabel(published: review.published)
-            Picker("Visibility resolution", selection: $makePrivate) {
+            Picker("Visibility resolution", selection: $draft.makePrivate) {
               Text("Choose a version").tag(Bool?.none)
               Text("Keep website visibility").tag(Optional(false))
               Text("Make voyage private").tag(Optional(true))
@@ -118,7 +102,8 @@ struct ConflictResolutionView: View {
         if !requiresVisibilityReview {
           Section("Public location preview") {
             PrecisionPreview(
-              granularity: workingReview?.resolvedFields.granularity ?? review.website.granularity,
+              granularity: draft.workingReview?.resolvedFields.granularity
+                ?? review.website.granularity,
               coordinate: model.workspace?.photos(for: review.voyageId).compactMap(\.coordinate)
                 .first
             )
@@ -130,8 +115,8 @@ struct ConflictResolutionView: View {
             saving
               || (!model.offline
                 && ((requiresVisibilityReview
-                  ? makePrivate == nil : workingReview?.fieldsChosen != true)
-                  || (requiresPhotoReview && photoReview == nil)))
+                  ? draft.makePrivate == nil : draft.workingReview?.fieldsChosen != true)
+                  || (requiresPhotoReview && draft.photoReview == nil)))
           )
         if savedLocally { Label("Resolution saved on this iPhone", systemImage: "iphone") }
         if model.offline {
@@ -195,8 +180,8 @@ struct ConflictResolutionView: View {
           "Export anything you want to keep first. This removes local sources and working copies and stops their pending work. It does not delete another website voyage."
         )
       }
-      .toolbar { if photoReview == .arrange { EditButton() } }
-      .onChange(of: workingReview) { _, value in
+      .toolbar { if draft.photoReview == .arrange { EditButton() } }
+      .onChange(of: draft.workingReview) { _, value in
         guard !finished, !saving, let value, let account = model.activeAccountId else { return }
         let previous = persistenceTask
         previous?.cancel()
@@ -223,7 +208,10 @@ struct ConflictResolutionView: View {
       LabeledContent("Website version", value: theirs)
       Picker(
         label,
-        selection: Binding(get: { choices[key] ?? .needsChoice }, set: { choices[key] = $0 })
+        selection: Binding(
+          get: { draft.choices[key] ?? .needsChoice },
+          set: { draft.choices[key] = $0 }
+        )
       ) {
         Text("Choose a version").tag(FieldResolution.needsChoice)
         Text("Use mine").tag(FieldResolution.local)
@@ -254,16 +242,18 @@ struct ConflictResolutionView: View {
       }
     }
     Section("Resolve photo membership and order") {
-      Picker("Photo resolution", selection: $photoReview) {
-        Text("Choose a photo resolution").tag(PhotoReview?.none)
-        ForEach(PhotoReview.allCases, id: \.self) { Text($0.rawValue).tag(Optional($0)) }
+      Picker("Photo resolution", selection: $draft.photoReview) {
+        Text("Choose a photo resolution").tag(ResolutionDraft.PhotoReview?.none)
+        ForEach(ResolutionDraft.PhotoReview.allCases, id: \.self) {
+          Text($0.rawValue).tag(Optional($0))
+        }
       }
       Text("Website deletions stay deleted. Local original files remain available in your export.")
     }
-    if photoReview == .arrange {
+    if draft.photoReview == .arrange {
       Section("Combined photo order") {
-        ForEach(combined, id: \.self) { Text(photoName($0)) }
-          .onMove { combined.move(fromOffsets: $0, toOffset: $1) }
+        ForEach(draft.combined, id: \.self) { Text(photoName($0)) }
+          .onMove { draft.combined.move(fromOffsets: $0, toOffset: $1) }
       }
     }
     let removed = photos.filter {
@@ -278,7 +268,7 @@ struct ConflictResolutionView: View {
           VStack(alignment: .leading) {
             Text(photo.filename)
             Button(
-              readded.contains(photo.id)
+              draft.readded.contains(photo.id)
                 ? "Added with a new upload identity" : "Add again as a new photo"
             ) {
               guard let account = model.activeAccountId else { return }
@@ -289,12 +279,12 @@ struct ConflictResolutionView: View {
                     photoId: photo.id,
                     publicConsent: publicConsent
                   )
-                  combined.append(.local(id))
-                  readded.insert(photo.id)
+                  draft.combined.append(.local(id))
+                  draft.readded.insert(photo.id)
                   await model.reloadWorkspace()
                 } catch { self.error = error.localizedDescription }
               }
-            }.disabled(readded.contains(photo.id) || (review.published && !publicConsent))
+            }.disabled(draft.readded.contains(photo.id) || (review.published && !publicConsent))
           }
         }
       }
@@ -310,7 +300,7 @@ struct ConflictResolutionView: View {
     }
     if let photo { return photo.filename }
     if case .website(let id) = item,
-      let position = review?.websitePhotos.firstIndex(of: id)
+      let position = draft.review?.websitePhotos.firstIndex(of: id)
     {
       return "Website photo \(position + 1)"
     }
@@ -321,40 +311,8 @@ struct ConflictResolutionView: View {
     ConflictReviewService(store: model.store, remote: model.client)
   }
 
-  private var workingReview: ConflictReview? {
-    guard var review else { return nil }
-    review.choices = choices
-    review.makePrivate = makePrivate
-    review.readded = readded
-    switch photoReview {
-    case .append: review.photoChoice = .websiteAppendingLocal
-    case .website: review.photoChoice = .website
-    case .arrange: review.photoChoice = .arranged(combined)
-    case nil: review.photoChoice = nil
-    }
-    return review
-  }
-
   private func display(_ value: ConflictReview) {
-    review = value
-    makePrivate = value.makePrivate
-    choices = value.choices
-    readded = value.readded
-    switch value.photoChoice {
-    case .website: photoReview = .website
-    case .websiteAppendingLocal: photoReview = .append
-    case .arranged: photoReview = .arrange
-    case nil: photoReview = nil
-    }
-    if case .arranged(let items) = value.photoChoice {
-      combined = items
-    } else {
-      combined =
-        value.websitePhotos.map(PhotoConflictItem.website)
-        + (model.workspace?.photos(for: value.voyageId).filter { $0.serverId == nil } ?? []).map {
-          .local($0.id)
-        }
-    }
+    draft = ResolutionDraft(value, photos: model.workspace?.photos(for: value.voyageId) ?? [])
   }
 
   private func load() async {
@@ -382,7 +340,7 @@ struct ConflictResolutionView: View {
   }
 
   private func save() {
-    guard let value = workingReview, let account = model.activeAccountId else { return }
+    guard let value = draft.workingReview, let account = model.activeAccountId else { return }
     saving = true
     error = nil
     Task {
@@ -410,6 +368,59 @@ struct ConflictResolutionView: View {
           await model.sync()
         }
       } catch { self.error = error.localizedDescription }
+    }
+  }
+}
+
+struct ResolutionDraft {
+  enum PhotoReview: String, CaseIterable {
+    case append = "Use website order and append my new photos"
+    case arrange = "Arrange combined photos"
+    case website = "Keep website version"
+  }
+
+  var review: ConflictReview?
+  var choices: [String: FieldResolution] = [:]
+  var readded: Set<UUID> = []
+  var makePrivate: Bool?
+  var photoReview: PhotoReview?
+  var combined: [PhotoConflictItem] = []
+
+  init() {}
+
+  var workingReview: ConflictReview? {
+    guard var review else { return nil }
+    review.choices = choices
+    review.makePrivate = makePrivate
+    review.readded = readded
+    switch photoReview {
+    case .append: review.photoChoice = .websiteAppendingLocal
+    case .website: review.photoChoice = .website
+    case .arrange: review.photoChoice = .arranged(combined)
+    case nil: review.photoChoice = nil
+    }
+    return review
+  }
+
+  init(_ value: ConflictReview, photos: [LocalPhoto]) {
+    review = value
+    makePrivate = value.makePrivate
+    choices = value.choices
+    readded = value.readded
+    switch value.photoChoice {
+    case .website: photoReview = .website
+    case .websiteAppendingLocal: photoReview = .append
+    case .arranged: photoReview = .arrange
+    case nil: photoReview = nil
+    }
+    if case .arranged(let items) = value.photoChoice {
+      combined = items
+    } else {
+      combined =
+        value.websitePhotos.map(PhotoConflictItem.website)
+        + photos.filter { $0.voyageId == value.voyageId && $0.serverId == nil }.map {
+          .local($0.id)
+        }
     }
   }
 }

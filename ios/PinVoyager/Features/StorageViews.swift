@@ -204,20 +204,14 @@ struct ExportVoyageView: View {
   let voyageId: UUID
 
   @State
-  private var preview: FileVault.ExportPreview?
-
-  @State
-  private var export: URL?
+  private var export = VoyageExport()
 
   @State
   private var exporting = false
 
-  @State
-  private var preparing = false
-
   var body: some View {
     Form {
-      if let preview {
+      if let preview = export.preview {
         LabeledContent("Original files included", value: String(preview.includedFiles))
         LabeledContent(
           "Original bytes",
@@ -237,27 +231,39 @@ struct ExportVoyageView: View {
             ).font(.footnote)
           }
         }
-        Button("Prepare export of local work") { Task { await prepare() } }.disabled(preparing)
+        Button("Prepare export of local work") {
+          Task { await export.prepare(model: model, voyageId: voyageId) }
+        }.disabled(export.preparing)
       }
-      if preparing { ProgressView("Preparing export") }
-      if let export {
+      if export.preparing { ProgressView("Preparing export") }
+      if let export = export.archive {
         ShareLink("Export local work", item: export)
         Button("Save export to Files") { exporting = true }
       }
     }.navigationTitle("Export voyage")
-      .task {
-        guard let workspace = model.workspace else { return }
-        do { preview = try await model.vault?.exportPreview(workspace, voyageId: voyageId) } catch {
-          model.error = error.localizedDescription
-        }
-      }
+      .task { await export.load(model: model, voyageId: voyageId) }
       .sheet(isPresented: $exporting) {
-        if let export { ExportFilesPicker(url: export) { _ in exporting = false } }
+        if let export = export.archive { ExportFilesPicker(url: export) { _ in exporting = false } }
       }
   }
+}
 
-  private func prepare() async {
-    guard let workspace = model.workspace, let vault = model.vault else { return }
+@MainActor
+@Observable
+final class VoyageExport {
+  private(set) var preview: FileVault.ExportPreview?
+  private(set) var archive: URL?
+  private(set) var preparing = false
+
+  func load(model: AppModel, voyageId: UUID) async {
+    guard let workspace = model.workspace else { return }
+    do { preview = try await model.vault?.exportPreview(workspace, voyageId: voyageId) } catch {
+      model.error = error.localizedDescription
+    }
+  }
+
+  func prepare(model: AppModel, voyageId: UUID) async {
+    guard !preparing, let workspace = model.workspace, let vault = model.vault else { return }
     preparing = true
     defer { preparing = false }
     do {
@@ -267,7 +273,7 @@ struct ExportVoyageView: View {
         destination: URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
           .appendingPathComponent("PinVoyager-export")
       )
-      export = url
+      archive = url
     } catch { model.error = error.localizedDescription }
   }
 }
