@@ -297,6 +297,11 @@ struct OwnerPhotoInformation: View {
     LabeledContent("Dimensions", value: "\(photo.width) × \(photo.height)")
     LabeledContent("Upload state", value: photo.transfer.label)
     if let date = photo.capturedAt { LabeledContent("Captured", value: date) }
+    location
+  }
+
+  @ViewBuilder
+  private var location: some View {
     if let coordinate = photo.coordinate {
       LabeledContent(
         "Exact location — private metadata",

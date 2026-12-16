@@ -182,8 +182,13 @@ struct DiscoveryMapView: View {
       .task(
         id: DiscoveryRequest(region: map.requestKey, access: model.publicAccess, active: active)
       ) {
-        map.selectedCluster = nil
-        guard active else { return }
+        // MapKit can finish adjusting the visible region while the sheet opens.
+        // A camera update alone must not dismiss the traveler's selection.
+        guard active else {
+          map.closeCluster()
+          return
+        }
+        if map.loadedAccess != model.publicAccess { map.closeCluster() }
         await map.query(model: model, width: geometry.size.width)
       }
     }

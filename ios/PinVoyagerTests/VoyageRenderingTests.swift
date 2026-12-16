@@ -52,6 +52,7 @@ final class VoyageRenderingTests: XCTestCase {
     state.photos[0].coordinate = Coordinate(latitude: -30, longitude: 139)
     state.photos[0].capturedAt = "2026-01-01T00:00:00Z"
     state.photos[0].variant = .pending
+    state.photos[1].capturedAt = "2026-01-02T00:00:00Z"
     state.photos[1].variant = .failed
     state.photos[1].source = nil
     state.photos[2].offlineCopy = OfflinePhotoCopy(revision: "7", variants: [:], byteCount: 0)

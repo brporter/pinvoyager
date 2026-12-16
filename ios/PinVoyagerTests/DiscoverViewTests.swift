@@ -166,6 +166,7 @@ final class DiscoverViewTests: XCTestCase {
     defer { window.isHidden = true }
     try await awaitFeature { !map.clusters.isEmpty }
     XCTAssertTrue(map.truncated)
+    map.selectedCluster = try XCTUnwrap(map.clusters.first)
     app.network = .offline
     try await awaitFeature { map.clusters.isEmpty }
     XCTAssertNil(map.selectedCluster)
@@ -256,6 +257,9 @@ extension DiscoverViewTests {
     let voyage = try XCTUnwrap(cluster.voyages.first)
     map.selectedCluster = cluster
     try await awaitFeature { root.presentedViewController?.isBeingPresented == false }
+    map.truncated = false
+    map.retry()
+    try await awaitFeature { map.truncated }
     XCTAssertEqual(map.selectedCluster?.voyages.first?.id, voyage.id)
     map.openAction(voyage, router: router)()
     try await awaitFeature { root.presentedViewController == nil }
